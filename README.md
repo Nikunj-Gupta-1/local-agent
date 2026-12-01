@@ -2,7 +2,14 @@
 
 A privacy-preserving autonomous coding and workspace assistant equipped with a native macOS CustomTkinter desktop app, an optional Flask SSE Web UI, a terminal CLI, a 3-agent collaborative orchestration loop (`PlannerAgent`, `ExecutorAgent`, `CriticAgent`), hybrid BM25 + vector Long-Term Memory RAG, and multi-provider AI support (Ollama, Google Gemini, NVIDIA NIM, LM Studio / OpenAI-compatible).
 
+![Local Agent Desktop UI — Task Plan & HITL Tool Authorization](assets/desktop_ui.jpg)
+
+<details>
+<summary>System Architecture Diagram</summary>
+
 ![System Architecture Diagram](architecture_diagram.jpg)
+
+</details>
 
 ---
 
