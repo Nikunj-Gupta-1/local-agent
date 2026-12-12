@@ -26,7 +26,7 @@ def main():
         print("""
 ╔═══════════════════════════════════════════════════════════════╗
 ║                   Local Agent Desktop App                     ║
-║      Ollama · Gemini · NVIDIA NIM · LM Studio · Memory RAG    ║
+║   Magnitude · OpenAI API · Ollama · Gemini · NIM · Memory RAG ║
 ╚═══════════════════════════════════════════════════════════════╝
 Opening native desktop window...
         """)

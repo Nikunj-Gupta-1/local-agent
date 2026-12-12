@@ -9,7 +9,7 @@ from core.providers.base import BaseProvider
 from core.providers.ollama_provider import OllamaProvider
 from core.providers.nvidia_provider import NvidiaProvider
 from core.providers.gemini_provider import GeminiProvider
-from core.providers.openai_compatible_provider import OpenAICompatibleProvider
+from core.providers.openai_compatible_provider import OpenAICompatibleProvider, MagnitudeProvider
 
 PROVIDER_REGISTRY = {
     "ollama": OllamaProvider,
@@ -17,6 +17,7 @@ PROVIDER_REGISTRY = {
     "gemini": GeminiProvider,
     "lmstudio": OpenAICompatibleProvider,
     "openai_compatible": OpenAICompatibleProvider,
+    "magnitude": MagnitudeProvider,
 }
 
 

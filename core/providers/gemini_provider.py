@@ -131,6 +131,7 @@ class GeminiProvider(BaseProvider):
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 1.0,
         enable_thinking: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         if not self.api_key:
             yield {"type": "error", "error": "Gemini API key is not configured."}
@@ -149,7 +150,7 @@ class GeminiProvider(BaseProvider):
             "contents": contents,
             "generationConfig": {
                 "temperature": temperature,
-                "maxOutputTokens": 16384,
+                "maxOutputTokens": int(max_tokens) if max_tokens is not None else 16384,
             },
         }
         if system_instruction:

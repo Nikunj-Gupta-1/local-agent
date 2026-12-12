@@ -24,9 +24,15 @@
     <div class="header-center">
       <div class="model-switcher">
         <span class="provider-badge" id="currentProviderBadge">OLLAMA</span>
-        <select class="model-select" id="headerModelSelect">
-          <option value="gemma4-e4b-64k:latest">gemma4-e4b-64k:latest</option>
+        <select class="model-select" id="headerProviderSelect" title="Switch active AI provider">
+          <option value="magnitude">Magnitude</option>
+          <option value="openai_compatible">OpenAI-Compatible</option>
+          <option value="ollama">Local Ollama</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="nvidia">NVIDIA NIM</option>
         </select>
+        <input class="model-input" id="headerModelInput" list="headerModelList" placeholder="Model ID (editable)" title="Pick a discovered model or type any custom model ID">
+        <datalist id="headerModelList"></datalist>
       </div>
     </div>
 
@@ -52,6 +58,30 @@
       </button>
     </div>
   </header>
+
+  <!-- ── Quick Context Mode & Remote Endpoint Bar ── -->
+  <div class="control-subbar">
+    <div class="subbar-group">
+      <span class="subbar-label">Context:</span>
+      <div class="mode-selector" id="contextModeSelector">
+        <button class="ctx-btn" data-ctx="low" title="Low Context (16k): tight file limits + early eviction">Low 16k</button>
+        <button class="ctx-btn active" data-ctx="normal" title="Normal Context (64k): balanced for 64k models">Normal 64k</button>
+        <button class="ctx-btn" data-ctx="high" title="High Context (128k+): cloud & large context models">High 128k+</button>
+      </div>
+    </div>
+
+    <div class="subbar-group">
+      <span class="subbar-label" id="quickEndpointLabel">Host / URL:</span>
+      <input type="text" class="endpoint-quick-input" id="quickEndpointInput" placeholder="10.30.90.212 or http://host:port/v1">
+      <button class="test-btn" id="quickConnectBtn">⚡ Connect</button>
+      <span id="quickConnStatus" style="font-size: 11.5px; color: var(--text-muted);"></span>
+    </div>
+
+    <div class="subbar-group">
+      <label class="toggle-chip"><input type="checkbox" id="quickThinkingToggle"> Thinking</label>
+      <label class="toggle-chip"><input type="checkbox" id="quickCriticToggle"> Critic</label>
+    </div>
+  </div>
 
   <!-- ── App Body ── -->
   <div class="app-body">
@@ -156,14 +186,24 @@
         <button id="closeSettings" style="background: none; border: none; color: var(--text-muted); cursor: pointer; font-size: 16px;">✕</button>
       </div>
       <div class="modal-body">
-        <!-- Default Provider -->
+        <!-- Default Provider & Context Mode -->
         <div class="config-row">
           <label class="config-label">Active Provider</label>
           <select class="config-input" id="cfgProvider">
+            <option value="magnitude">Magnitude (Remote / Local)</option>
+            <option value="openai_compatible">Custom / OpenAI-Compatible API (LM Studio, vLLM, OpenRouter...)</option>
             <option value="ollama">Local Ollama</option>
             <option value="gemini">Google Gemini</option>
             <option value="nvidia">NVIDIA NIM</option>
-            <option value="lmstudio">LM Studio / Local AI (OpenAI Compatible)</option>
+          </select>
+        </div>
+
+        <div class="config-row">
+          <label class="config-label">Context Window Mode</label>
+          <select class="config-input" id="cfgContextMode">
+            <option value="low">Low (16k) — tight file caps &amp; early eviction</option>
+            <option value="normal">Normal (64k) — balanced</option>
+            <option value="high">High (128k+) — cloud / large context</option>
           </select>
         </div>
 
@@ -218,21 +258,46 @@
           <div id="ollamaTestStatus" style="font-size: 12px;"></div>
         </div>
 
-        <!-- LM Studio / OpenAI-Compatible Card -->
+        <!-- Magnitude (Remote / Local) Card -->
         <div class="provider-config-box">
           <div style="display: flex; justify-content: space-between; align-items: center;">
-            <span style="font-weight: 600; font-size: 13.5px; color: #c084fc;">LM Studio / OpenAI-Compatible Endpoint</span>
-            <button class="test-btn" onclick="testProvider('lmstudio')">Test Connection</button>
+            <span style="font-weight: 600; font-size: 13.5px; color: #f59e0b;">Magnitude (Remote / Local)</span>
+            <button class="test-btn" onclick="testProvider('magnitude')">Test &amp; Fetch Models</button>
           </div>
           <div class="config-row">
-            <label class="config-label">Base URL</label>
+            <label class="config-label">Remote IP or Base URL (e.g. 10.30.90.212 or http://10.30.90.212:10100/inference/v1)</label>
+            <input type="text" class="config-input" id="cfgMagnitudeUrl" placeholder="http://10.30.90.212:10100/inference/v1">
+          </div>
+          <div class="config-row">
+            <label class="config-label">Network Access Key</label>
+            <input type="password" class="config-input" id="cfgMagnitudeKey" placeholder="Paste Magnitude networkApiKey">
+          </div>
+          <div class="config-row">
+            <label class="config-label">Default Model (exact ID or 'default')</label>
+            <input type="text" class="config-input" id="cfgMagnitudeModel" placeholder="default">
+          </div>
+          <div id="magnitudeTestStatus" style="font-size: 12px;"></div>
+        </div>
+
+        <!-- Custom / OpenAI-Compatible Card -->
+        <div class="provider-config-box">
+          <div style="display: flex; justify-content: space-between; align-items: center;">
+            <span style="font-weight: 600; font-size: 13.5px; color: #c084fc;">Custom / OpenAI-Compatible API (LM Studio, vLLM, OpenRouter, Groq...)</span>
+            <button class="test-btn" onclick="testProvider('openai_compatible')">Test &amp; Fetch Models</button>
+          </div>
+          <div class="config-row">
+            <label class="config-label">Base URL (any standard /v1 endpoint)</label>
             <input type="text" class="config-input" id="cfgLmUrl" value="http://localhost:1234/v1">
+          </div>
+          <div class="config-row">
+            <label class="config-label">API Key (optional)</label>
+            <input type="password" class="config-input" id="cfgLmKey" placeholder="Optional Bearer key">
           </div>
           <div class="config-row">
             <label class="config-label">Model</label>
             <input type="text" class="config-input" id="cfgLmModel" placeholder="local-model">
           </div>
-          <div id="lmstudioTestStatus" style="font-size: 12px;"></div>
+          <div id="openai_compatibleTestStatus" style="font-size: 12px;"></div>
         </div>
 
         <button class="btn-authorize" id="saveSettingsBtn" style="padding: 10px; font-size: 13px;">Save All Settings</button>

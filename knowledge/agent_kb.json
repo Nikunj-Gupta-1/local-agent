@@ -22,7 +22,7 @@
   {
     "id": "kb-providers-005",
     "category": "architecture",
-    "content": "Unified BaseProvider supports four backends: local Ollama (/api/chat, /api/tags), OpenAI-compatible LM Studio (/v1), Google Gemini (:streamGenerateContent?alt=sse with functionDeclarations), and NVIDIA NIM (integrate.api.nvidia.com/v1 with rate pacing and 429/503 exponential backoff)."
+    "content": "Unified BaseProvider supports five backends: remote/local Magnitude (/inference/v1 on port 10100 with Bearer Network Access Key, bare-IP URL normalization, and automatic retry on 503 overload and 500 prefix-cache residency errors), any standard OpenAI-compatible /v1 API (LM Studio, vLLM, OpenRouter, Groq), local Ollama (/api/chat, /api/tags), Google Gemini (:streamGenerateContent?alt=sse with functionDeclarations), and NVIDIA NIM (integrate.api.nvidia.com/v1 with rate pacing and 429/503 backoff)."
   },
   {
     "id": "kb-workflow-006",
@@ -37,6 +37,11 @@
   {
     "id": "kb-troubleshooting-008",
     "category": "solution",
-    "content": "If Ollama returns connection refused at 127.0.0.1:11434, run `ollama serve` or launch Ollama.app. If NVIDIA NIM returns HTTP 410 Gone, switch to an active model such as nvidia/nemotron-3-ultra-550b-a55b in Settings."
+    "content": "If Ollama returns connection refused at 127.0.0.1:11434, run `ollama serve` or launch Ollama.app. If NVIDIA NIM returns HTTP 410 Gone, switch to an active model such as nvidia/nemotron-3-ultra-550b-a55b in Settings. If remote Magnitude returns HTTP 503 overloaded ('bytes are required') or HTTP 500 prefix-cache residency errors, the provider retries automatically; lowering Max Output Tokens in Magnitude settings (e.g. 4096-8192 instead of 50k) and closing unused chats on the remote machine frees request memory."
+  },
+  {
+    "id": "kb-context-009",
+    "category": "architecture",
+    "content": "Selectable Context Window Modes (core/context.py) offer Low (16k), Normal (64k), and High (128k+) profiles controlling file/line/dir/command caps, memory/scratchpad budgets, multi-pass context eviction (preserving atomic tool-call turns), and clamped max_tokens. AgentEngine retains bounded multi-turn session history across prompts and resets cleanly via reset_session()."
   }
 ]

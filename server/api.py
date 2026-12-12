@@ -12,7 +12,12 @@ import yaml
 from pathlib import Path
 from flask import Flask, request, Response, jsonify, send_from_directory
 from core.engine import AgentEngine
+from core.context import CONTEXT_PROFILES, normalize_context_mode
 from core.providers import get_provider
+from core.providers.openai_compatible_provider import (
+    normalize_magnitude_url,
+    normalize_openai_base_url,
+)
 
 CFG_PATH = Path(__file__).parent.parent / "config.yaml"
 
@@ -49,6 +54,9 @@ def get_config():
         "config": cfg,
         "active_provider": engine.provider_name,
         "safety_mode": engine.safety_mode,
+        "context_mode": engine.get_effective_context_mode(),
+        "context_window": engine._effective_context_window(),
+        "context_profiles": CONTEXT_PROFILES,
         "workspace_roots": engine.workspace_roots,
     })
 
@@ -56,6 +64,16 @@ def get_config():
 @app.route("/api/config", methods=["POST"])
 def update_config():
     data = request.json or {}
+    if data.get("magnitude_url"):
+        data["magnitude_url"] = normalize_magnitude_url(data["magnitude_url"])
+    if data.get("openai_base_url"):
+        data["openai_base_url"] = normalize_openai_base_url(data["openai_base_url"])
+    if "context_mode" in data:
+        norm_cm = normalize_context_mode(data["context_mode"])
+        if norm_cm:
+            data["context_mode"] = norm_cm
+            data["context_window"] = CONTEXT_PROFILES[norm_cm]["context_window"]
+
     cfg = load_config()
     cfg.update(data)
     save_config(cfg)
@@ -63,25 +81,53 @@ def update_config():
     # Update active engine settings
     if "safety_mode" in data:
         engine.set_safety_mode(data["safety_mode"])
-    if "provider" in data or "model" in data or "gemini_api_key" in data or "nvidia_api_key" in data:
+    if "context_mode" in data:
+        engine.set_context_mode(data["context_mode"])
+    if "enable_thinking" in data:
+        engine.config["enable_thinking"] = bool(data["enable_thinking"])
+    if "satisfaction_loop" in data and isinstance(data["satisfaction_loop"], dict):
+        engine.config["satisfaction_loop"] = data["satisfaction_loop"]
+    provider_keys = {
+        "provider", "model", "gemini_api_key", "gemini_model",
+        "nvidia_api_key", "nvidia_model", "ollama_url", "ollama_model",
+        "openai_base_url", "openai_api_key", "lm_model",
+        "magnitude_url", "magnitude_api_key", "magnitude_model",
+        "magnitude_context_window", "context_window", "context_mode",
+        "connect_timeout", "read_timeout", "send_thinking_control",
+    }
+    if any(k in data for k in provider_keys):
         prov = data.get("provider", engine.provider_name)
         engine.set_provider(prov, cfg)
     if "workspace_roots" in data and data["workspace_roots"]:
         engine.set_workspace_root(data["workspace_roots"][0])
 
-    return jsonify({"ok": True, "message": "Settings saved successfully", "config": cfg})
+    return jsonify({
+        "ok": True,
+        "message": "Settings saved successfully",
+        "config": cfg,
+        "context_mode": engine.get_effective_context_mode(),
+        "context_window": engine._effective_context_window(),
+    })
 
 
 @app.route("/api/providers/test", methods=["POST"])
 def test_provider():
     data = request.json or {}
     provider_name = data.get("provider", "ollama")
+    if data.get("magnitude_url"):
+        data["magnitude_url"] = normalize_magnitude_url(data["magnitude_url"])
+    if data.get("openai_base_url"):
+        data["openai_base_url"] = normalize_openai_base_url(data["openai_base_url"])
     test_cfg = load_config()
     test_cfg.update(data)
 
     try:
         prov = get_provider(provider_name, test_cfg)
         res = prov.test_connection()
+        if data.get("magnitude_url"):
+            res["normalized_url"] = data["magnitude_url"]
+        elif data.get("openai_base_url"):
+            res["normalized_url"] = data["openai_base_url"]
         return jsonify(res)
     except Exception as e:
         return jsonify({"ok": False, "message": str(e), "models": []})
@@ -106,14 +152,24 @@ def chat_stream():
     session_id = data.get("session_id", "")
     provider_override = data.get("provider")
     model_override = data.get("model")
+    context_mode_override = data.get("context_mode")
 
     if not prompt:
         return jsonify({"ok": False, "error": "Prompt cannot be empty"}), 400
 
+    if context_mode_override:
+        engine.set_context_mode(context_mode_override)
+
     if provider_override and provider_override != engine.provider_name:
         cfg = load_config()
+        if context_mode_override:
+            cfg["context_mode"] = context_mode_override
         if model_override:
             cfg["model"] = model_override
+            if provider_override == "magnitude":
+                cfg["magnitude_model"] = model_override
+            elif provider_override in ("lmstudio", "openai_compatible"):
+                cfg["lm_model"] = model_override
         engine.set_provider(provider_override, cfg)
     elif model_override:
         engine.config["model"] = model_override
@@ -141,6 +197,12 @@ def respond_action():
 def interrupt_run():
     engine.interrupt()
     return jsonify({"ok": True, "message": "Interrupt requested."})
+
+
+@app.route("/api/session/reset", methods=["POST"])
+def reset_session():
+    engine.reset_session()
+    return jsonify({"ok": True, "message": "Session history and scratchpad cleared."})
 
 
 @app.route("/api/redirect", methods=["POST"])

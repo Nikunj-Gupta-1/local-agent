@@ -38,6 +38,19 @@ class TestPromptClassifier(unittest.TestCase):
             route, _ = self.classifier.classify(msg)
             self.assertEqual(route, "PLAN", f"Failed on: {msg}")
 
+    def test_greeting_prefix_does_not_swallow_workspace_task(self):
+        # Greeting followed by a real multi-file workspace task should NOT hit the pure-greeting regex
+        class _PlanMock:
+            def chat_stream(self, messages, tools=None, temperature=0.0, enable_thinking=False, max_tokens=None):
+                yield {"type": "token", "content": "PLAN"}
+                yield {"type": "done", "content": "PLAN", "thinking": "", "tool_calls": []}
+
+        route, _ = self.classifier.classify(
+            "hello. give me a summary of all the planned trips as per the files in this workspace",
+            provider=_PlanMock(),
+        )
+        self.assertEqual(route, "PLAN")
+
     def test_mode_overrides(self):
         always_plan = PromptClassifier(mode="always_plan")
         route, _ = always_plan.classify("hello")

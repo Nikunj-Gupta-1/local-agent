@@ -9,7 +9,8 @@ whether a subtask passes, needs a targeted retry, or requires dynamic replanning
 import json
 import re
 from typing import Any, Callable, Dict, Generator, List, Optional
-from core.providers.base import BaseProvider
+from core.providers.base import BaseProvider, call_chat_stream
+from core.context import fit_messages_to_budget, compute_safe_max_tokens
 from core.tools_schema import TOOLS_SCHEMA
 
 CRITIC_TOOL_NAMES = {"stat_file", "read_file", "read_file_lines", "list_dir"}
@@ -91,6 +92,7 @@ class CriticAgent:
         report: Dict[str, Any],
         original_request: str = "",
         tool_runner: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], Generator[Dict[str, Any], None, Dict[str, Any]]]] = None,
+        context_window: int = 16384,
     ) -> Generator[Dict[str, Any], None, Dict[str, Any]]:
         """Evaluates an ExecutionReport, optionally using read-only tools to verify files."""
         summary_parts: List[str] = []
@@ -129,14 +131,24 @@ class CriticAgent:
         tools_arg = self.critic_tools if tool_runner is not None else None
 
         for turn in range(self.max_verify_turns if tools_arg else 1):
+            turn_tools = tools_arg if turn < self.max_verify_turns - 1 else None
+            messages, _, est_tokens = fit_messages_to_budget(
+                messages,
+                context_window=context_window,
+                tools=turn_tools,
+            )
+            critic_max_tokens = compute_safe_max_tokens(est_tokens, context_window, requested_max_tokens=512)
+
             full_text: List[str] = []
             tool_calls: List[Dict[str, Any]] = []
 
-            for chunk in provider.chat_stream(
+            for chunk in call_chat_stream(
+                provider,
                 messages,
-                tools=tools_arg if turn < self.max_verify_turns - 1 else None,
+                tools=turn_tools,
                 temperature=self.temperature,
                 enable_thinking=False,
+                max_tokens=critic_max_tokens,
             ):
                 ctype = chunk.get("type")
                 if ctype == "token":

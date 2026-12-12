@@ -52,19 +52,23 @@ class OllamaProvider(BaseProvider):
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 1.0,
         enable_thinking: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         endpoint = f"{self.url}/api/chat"
+        options: Dict[str, Any] = {
+            "num_ctx": self.context_window,
+            "temperature": temperature,
+            "top_k": 64,
+            "top_p": 0.95,
+        }
+        if max_tokens is not None:
+            options["num_predict"] = int(max_tokens)
         payload = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "think": enable_thinking,
-            "options": {
-                "num_ctx": self.context_window,
-                "temperature": temperature,
-                "top_k": 64,
-                "top_p": 0.95,
-            },
+            "options": options,
         }
         if tools:
             payload["tools"] = tools

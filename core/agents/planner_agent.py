@@ -11,7 +11,8 @@ Capabilities:
 import json
 import re
 from typing import Any, Callable, Dict, Generator, List, Optional
-from core.providers.base import BaseProvider
+from core.providers.base import BaseProvider, call_chat_stream
+from core.context import fit_messages_to_budget, compute_safe_max_tokens
 from core.tools_schema import TOOLS_SCHEMA
 
 PLANNER_TOOL_NAMES = {"list_dir", "find_similar_files", "stat_file", "read_file", "recall_memory", "ask_user"}
@@ -124,12 +125,19 @@ class PlannerAgent:
         memory_context: str = "",
         tool_runner: Optional[Callable[[str, Dict[str, Any], Dict[str, Any]], Generator[Dict[str, Any], None, Dict[str, Any]]]] = None,
         enable_discovery_tools: bool = True,
+        context_window: int = 16384,
     ) -> Generator[Dict[str, Any], None, Optional[Dict[str, Any]]]:
         """
         Yields intermediate tool/thinking events while constructing the subtask DAG.
         Returns the parsed plan dict (or None on parse failure).
         """
-        sys_msg = PLANNER_SYSTEM_PROMPT.format(max_subtasks=self.max_subtasks)
+        effective_max_subtasks = min(self.max_subtasks, 6) if context_window <= 16384 else self.max_subtasks
+        sys_msg = PLANNER_SYSTEM_PROMPT.format(max_subtasks=effective_max_subtasks)
+        if context_window <= 16384:
+            sys_msg += (
+                f"\nContext constraint: Target model has a tight {context_window}-token window. "
+                "Keep each subtask small, focused on 1-2 files max, and avoid unnecessary subtasks."
+            )
         user_parts = [
             f"User Request:\n{user_request}",
             f"Top-Level Workspace Snapshot:\n{workspace_snapshot}",
@@ -146,10 +154,24 @@ class PlannerAgent:
         tools_arg = self.planner_tools if (enable_discovery_tools and tool_runner is not None) else None
 
         for turn in range(self.max_discovery_turns if tools_arg else 1):
+            messages, _, est_tokens = fit_messages_to_budget(
+                messages,
+                context_window=context_window,
+                tools=tools_arg,
+            )
+            plan_max_tokens = compute_safe_max_tokens(est_tokens, context_window, requested_max_tokens=1500)
+
             full_text: List[str] = []
             tool_calls: List[Dict[str, Any]] = []
 
-            for chunk in provider.chat_stream(messages, tools=tools_arg, temperature=0.2, enable_thinking=False):
+            for chunk in call_chat_stream(
+                provider,
+                messages,
+                tools=tools_arg,
+                temperature=0.2,
+                enable_thinking=False,
+                max_tokens=plan_max_tokens,
+            ):
                 ctype = chunk.get("type")
                 if ctype == "token":
                     full_text.append(chunk.get("content", ""))
@@ -221,7 +243,14 @@ class PlannerAgent:
         ]
 
         full_text: List[str] = []
-        for chunk in provider.chat_stream(messages, tools=None, temperature=0.2, enable_thinking=False):
+        for chunk in call_chat_stream(
+            provider,
+            messages,
+            tools=None,
+            temperature=0.2,
+            enable_thinking=False,
+            max_tokens=1500,
+        ):
             if chunk.get("type") == "token":
                 full_text.append(chunk.get("content", ""))
             elif chunk.get("type") == "done" and chunk.get("content") and not full_text:

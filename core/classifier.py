@@ -8,21 +8,27 @@ or a direct single response (DIRECT).
 
 import re
 from typing import Tuple
-from core.providers.base import BaseProvider
+from core.providers.base import BaseProvider, call_chat_stream
 
 # Instant Direct Patterns (0ms latency regex matching)
 DIRECT_PATTERNS = [
-    # Greetings & Chit-chat
-    r"^(hi|hello|hey|greetings|good\s+(morning|afternoon|evening)|yo|sup)\b",
-    r"^(who\s+are\s+you|what\s+can\s+you\s+do|how\s+are\s+you|what\s+is\s+your\s+name)\b",
-    r"^(thanks|thank\s+you|ok|okay|bye|goodbye|see\s+ya)\b",
+    # Pure greetings & chit-chat (must NOT swallow follow-up workspace tasks like "hello. summarize all files...")
+    r"^(hi|hello|hey|greetings|good\s+(morning|afternoon|evening)|yo|sup)[\s!.,?]*$",
+    r"^(who\s+are\s+you|what\s+can\s+you\s+do|how\s+are\s+you|what\s+is\s+your\s+name)[\s!.,?]*$",
+    r"^(thanks|thank\s+you|ok|okay|bye|goodbye|see\s+ya)[\s!.,?]*$",
 
-    # Direct Knowledge, Math, Explanations, Q&A
+    # Direct Knowledge, Math, Explanations, Q&A (only when not asking to inspect workspace files)
     r"^(what\s+is|what\s+are|define|explain|tell\s+me|describe|how\s+to|how\s+can\s+i)\b",
     r"^(why\s+is|why\s+does|how\s+does|how\s+do\s+i)\b",
     r"^(difference\s+between|compare|contrast|summarize|translate|rewrite|format)\b",
     r"^(write\s+a\s+(poem|story|email|message|haiku|joke))\b",
     r".*\b(multiply|matrices|matrix|calculate|compute|solve|equation|formula)\b.*",
+]
+
+# Workspace / multi-file signals that should NOT be short-circuited by simple Q&A direct patterns
+WORKSPACE_MULTI_FILE_PATTERNS = [
+    r"\b(all\s+(the\s+)?files|files\s+in\s+(this|the)\s+(workspace|folder|dir|directory|project|repo))\b",
+    r"\b(entire\s+(workspace|project|repo|codebase)|across\s+(all\s+)?files)\b",
 ]
 
 # Definite Multi-Step Planning Triggers
@@ -64,10 +70,13 @@ class PromptClassifier:
             if re.search(pat, p, re.IGNORECASE):
                 return "PLAN", f"Multi-step engineering task matched pattern: '{pat}'"
 
-        # Tier 1: Check instant direct patterns
-        for pat in DIRECT_PATTERNS:
-            if re.search(pat, p, re.IGNORECASE):
-                return "DIRECT", f"Direct query matched pattern: '{pat}'"
+        # Tier 1b: Multi-file workspace inspection requests shouldn't be capped as quick Q&A
+        is_workspace_multi = any(re.search(pat, p, re.IGNORECASE) for pat in WORKSPACE_MULTI_FILE_PATTERNS)
+        if not is_workspace_multi:
+            # Tier 1: Check instant direct patterns
+            for pat in DIRECT_PATTERNS:
+                if re.search(pat, p, re.IGNORECASE):
+                    return "DIRECT", f"Direct query matched pattern: '{pat}'"
 
         # Short queries (< 35 chars without action verbs)
         if len(p) < 35 and not any(kw in p.lower() for kw in ["fix", "build", "create", "test", "run", "edit", "write"]):
@@ -81,7 +90,14 @@ class PromptClassifier:
                     {"role": "user", "content": CLASSIFIER_PROMPT.format(prompt=p[:400])},
                 ]
                 tokens = []
-                for chunk in provider.chat_stream(messages, temperature=0.0, tools=None):
+                for chunk in call_chat_stream(
+                    provider,
+                    messages,
+                    temperature=0.0,
+                    tools=None,
+                    enable_thinking=False,
+                    max_tokens=16,
+                ):
                     if chunk.get("type") == "token":
                         tokens.append(chunk.get("content", ""))
                 res_text = "".join(tokens).strip().upper()

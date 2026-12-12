@@ -36,7 +36,7 @@ def _guard(path: str, roots: list[str]) -> Path:
 
 # ── tools ────────────────────────────────────────────────────────────────────
 
-def list_dir(path: str, roots: list[str]) -> dict:
+def list_dir(path: str, roots: list[str], max_entries: int = 80) -> dict:
     """
     List files and subdirectories inside an allowed path.
     Returns a dict with 'entries' (list of dicts with name, type, size_bytes).
@@ -47,8 +47,13 @@ def list_dir(path: str, roots: list[str]) -> dict:
     if not p.is_dir():
         return {"ok": False, "error": f"Not a directory: {path}"}
 
+    all_items = sorted(p.iterdir())
+    total_entries = len(all_items)
+    truncated = max_entries > 0 and total_entries > max_entries
+    selected_items = all_items[:max_entries] if truncated else all_items
+
     entries = []
-    for item in sorted(p.iterdir()):
+    for item in selected_items:
         entry = {
             "name": item.name,
             "type": "dir" if item.is_dir() else "file",
@@ -57,7 +62,11 @@ def list_dir(path: str, roots: list[str]) -> dict:
             entry["size_bytes"] = item.stat().st_size
         entries.append(entry)
 
-    return {"ok": True, "path": str(p), "entries": entries}
+    res = {"ok": True, "path": str(p), "entries": entries, "total_entries": total_entries}
+    if truncated:
+        res["truncated"] = True
+        res["note"] = f"Showing first {len(entries)} of {total_entries} entries."
+    return res
 
 
 def find_similar_files(query: str, root: str, roots: list[str], max_results: int = 10) -> dict:
@@ -143,11 +152,18 @@ def stat_file(path: str, roots: list[str]) -> dict:
     }
 
 
-def read_file_lines(path: str, roots: list[str], start_line: int, end_line: int) -> dict:
+def read_file_lines(
+    path: str,
+    roots: list[str],
+    start_line: int,
+    end_line: int,
+    max_lines: int = 150,
+    max_bytes: int = 16000,
+) -> dict:
     """
     Read a specific inclusive line range from a text file (1-indexed).
     Use this instead of read_file when you only need part of a large file.
-    This is the preferred tool for inspecting large files to preserve context.
+    Applies max_lines and max_bytes caps to protect small context windows.
     """
     p = _guard(path, roots)
     if not p.exists():
@@ -165,15 +181,46 @@ def read_file_lines(path: str, roots: list[str], start_line: int, end_line: int)
         return {"ok": False, "error": f"Could not read file: {exc}"}
 
     total_lines = len(all_lines)
-    # Clamp to actual file length
-    end_line = min(end_line, total_lines)
-    selected = all_lines[start_line - 1 : end_line]
+    requested_end = min(end_line, total_lines)
+    truncated = False
 
-    return {
+    effective_end = requested_end
+    if max_lines > 0 and (effective_end - start_line + 1) > max_lines:
+        effective_end = start_line + max_lines - 1
+        truncated = True
+
+    selected = all_lines[start_line - 1 : effective_end]
+    content = "".join(selected)
+
+    if max_bytes > 0 and len(content.encode("utf-8")) > max_bytes:
+        # Trim line-by-line cleanly to stay within max_bytes
+        kept_lines = []
+        used_bytes = 0
+        for ln in selected:
+            ln_bytes = len(ln.encode("utf-8"))
+            if used_bytes + ln_bytes > max_bytes and kept_lines:
+                truncated = True
+                break
+            kept_lines.append(ln)
+            used_bytes += ln_bytes
+        content = "".join(kept_lines)
+        if len(content.encode("utf-8")) > max_bytes:
+            content = content.encode("utf-8")[:max_bytes].decode("utf-8", errors="replace")
+            truncated = True
+        effective_end = start_line + len(kept_lines) - 1
+
+    res = {
         "ok": True,
         "path": str(p),
         "start_line": start_line,
-        "end_line": end_line,
+        "end_line": effective_end,
         "total_lines": total_lines,
-        "content": "".join(selected),
+        "content": content,
     }
+    if truncated:
+        res["truncated"] = True
+        res["note"] = (
+            f"Range capped at line {effective_end} (requested up to {requested_end}) "
+            f"to stay within context limits. Call read_file_lines from line {effective_end + 1} for more."
+        )
+    return res

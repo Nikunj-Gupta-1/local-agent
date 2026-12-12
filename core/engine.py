@@ -19,7 +19,13 @@ from pathlib import Path
 from typing import Dict, Any, List, Optional, Generator
 
 from core.providers import get_provider
-from core.providers.base import BaseProvider
+from core.providers.base import BaseProvider, call_chat_stream
+from core.context import (
+    fit_messages_to_budget,
+    compute_safe_max_tokens,
+    get_context_profile,
+    normalize_context_mode,
+)
 from core.tools_schema import TOOLS_SCHEMA
 from core.scratchpad import ScratchpadManager
 from core.classifier import PromptClassifier
@@ -27,6 +33,7 @@ from core.memory.store import MemoryStore
 from core.memory.hook import get_memory_context
 from core.memory.indexer import harvest_session_memory
 from core.agents import CollaborationBus, PlannerAgent, ExecutorAgent, CriticAgent
+from core.agents.executor_agent import _summarize_tool_result
 
 from tools.files import list_dir, find_similar_files, read_file, read_file_lines, stat_file
 from tools.shell import run_command
@@ -39,6 +46,7 @@ from tools.memory import recall_memory, set_memory_store
 class AgentEngine:
     def __init__(self, config: Dict[str, Any]):
         self.config = config
+        self.context_mode: Optional[str] = normalize_context_mode(config.get("context_mode"))
         self.provider_name = config.get("provider", "ollama")
         self.provider: BaseProvider = get_provider(self.provider_name, config)
 
@@ -67,8 +75,13 @@ class AgentEngine:
         # Specialized multi-agent collaborators
         max_sub = int(config.get("scope_assessment", {}).get("max_subtasks", 12))
         eval_temp = float(config.get("satisfaction_loop", {}).get("evaluator_temperature", 0.1))
+        max_turns_direct = int(config.get("max_turns_direct", 15))
+        max_turns_subtask = int(config.get("max_turns_subtask", 15))
         self.planner_agent = PlannerAgent(max_subtasks=max_sub)
-        self.executor_agent = ExecutorAgent()
+        self.executor_agent = ExecutorAgent(
+            max_turns_direct=max_turns_direct,
+            max_turns_subtask=max_turns_subtask,
+        )
         self.critic_agent = CriticAgent(temperature=eval_temp)
         self.bus = CollaborationBus()
 
@@ -83,6 +96,63 @@ class AgentEngine:
         # Input response queue for interactive approvals, plan review, and ask_user
         self.approval_queues: Dict[str, queue.Queue] = {}
         self._action_seq = 0
+        # Session conversation history across user prompts (user + assistant turns)
+        self.conversation_history: List[Dict[str, str]] = []
+
+    def reset_session(self):
+        """Clear both scratchpad state and multi-turn conversation history for a new chat."""
+        self.scratchpad.clear()
+        self.conversation_history.clear()
+
+    def _record_conversation_turn(self, user_prompt: str, assistant_reply: str):
+        """Persist a completed user/assistant turn in session memory (bounded per turn)."""
+        u_txt = (user_prompt or "").strip()
+        a_txt = (assistant_reply or "").strip()
+        if not u_txt:
+            return
+        self.conversation_history.append({"role": "user", "content": u_txt[:3000]})
+        if a_txt:
+            self.conversation_history.append({"role": "assistant", "content": a_txt[:6000]})
+        # Cap total stored messages to last 24 entries (12 user+assistant pairs)
+        if len(self.conversation_history) > 24:
+            self.conversation_history = self.conversation_history[-24:]
+
+    def _recent_conversation_messages(self, profile: Dict[str, Any]) -> List[Dict[str, str]]:
+        """Return recent session turns fitting safely inside a fraction of the active context budget."""
+        if not self.conversation_history:
+            return []
+        mode_id = profile.get("id", "normal")
+        max_chars = {"low": 2400, "normal": 8000, "high": 16000}.get(mode_id, 6000)
+        selected: List[Dict[str, str]] = []
+        used = 0
+        # Walk backwards from most recent messages so latest answers are always retained
+        for msg in reversed(self.conversation_history):
+            c = str(msg.get("content", ""))
+            if used + len(c) > max_chars and selected:
+                break
+            if len(c) > max_chars:
+                c = c[: max(400, max_chars - 40)] + "\n... [earlier reply truncated]"
+            selected.append({"role": msg["role"], "content": c})
+            used += len(c)
+        selected.reverse()
+        # Ensure history starts cleanly on a 'user' message
+        while selected and selected[0].get("role") != "user":
+            selected.pop(0)
+        return selected
+
+    def _format_recent_conversation(self, profile: Dict[str, Any]) -> str:
+        """Compact readable summary of recent chat turns for PlannerAgent."""
+        msgs = self._recent_conversation_messages(profile)
+        if not msgs:
+            return ""
+        lines = []
+        for m in msgs[-6:]:
+            role = "User" if m["role"] == "user" else "Assistant"
+            snippet = m["content"].strip()
+            if len(snippet) > 900:
+                snippet = snippet[:900] + "..."
+            lines.append(f"{role}: {snippet}")
+        return "\n".join(lines)
 
     def _next_action_id(self, name: str) -> str:
         self._action_seq += 1
@@ -92,10 +162,29 @@ class AgentEngine:
         if mode in ("safe", "auto", "strict"):
             self.safety_mode = mode
 
+    def set_context_mode(self, mode: str):
+        norm = normalize_context_mode(mode)
+        if not norm:
+            return
+        self.context_mode = norm
+        self.config["context_mode"] = norm
+        profile = self._active_context_profile()
+        if hasattr(self.provider, "context_window"):
+            self.provider.context_window = profile["context_window"]
+
+    def get_effective_context_mode(self) -> str:
+        return self._active_context_profile()["id"]
+
     def set_provider(self, provider_name: str, config: Dict[str, Any]):
         self.config.update(config)
+        if "context_mode" in config:
+            self.context_mode = normalize_context_mode(config.get("context_mode"))
+        elif self.context_mode:
+            self.config["context_mode"] = self.context_mode
         self.provider_name = provider_name
         self.provider = get_provider(provider_name, self.config)
+        if self.context_mode and hasattr(self.provider, "context_window"):
+            self.provider.context_window = self._active_context_profile()["context_window"]
 
     def set_workspace_root(self, root_path: str):
         resolved = str(Path(os.path.expanduser(root_path)).resolve())
@@ -132,10 +221,19 @@ class AgentEngine:
             pass
         return "(could not snapshot workspace)"
 
+    def _effective_context_window(self) -> int:
+        return int(self._active_context_profile()["context_window"])
+
+    def _active_context_profile(self) -> Dict[str, Any]:
+        prov_ctx = getattr(self.provider, "context_window", None)
+        raw_ctx = int(prov_ctx) if prov_ctx else int(self.config.get("context_window", 65536) or 65536)
+        return get_context_profile(mode=self.context_mode, context_window=raw_ctx)
+
     def _build_full_system_prompt(self, memory_context: str = "") -> str:
         roots_block = "\n".join(f"- {r}" for r in self.workspace_roots) or "- ."
         base_prompt = self.base_system_prompt.replace("{workspace_roots_list}", roots_block)
-        pad = self.scratchpad.build_agent_view()
+        profile = self._active_context_profile()
+        pad = self.scratchpad.build_agent_view(max_chars=int(profile["scratchpad_max_chars"]))
         parts = [base_prompt]
         if memory_context:
             parts.append(f"\n---\n{memory_context}\n---")
@@ -145,14 +243,17 @@ class AgentEngine:
 
     def _dispatch_tool(self, name: str, args: Dict[str, Any], action_id: str) -> Dict[str, Any]:
         roots = self.workspace_roots
-        max_f = self.config.get("max_file_bytes", 65536)
-        max_cmd = self.config.get("max_command_output_chars", 4000)
+        profile = self._active_context_profile()
+        max_f = int(profile["max_file_bytes"])
+        max_cmd = int(profile["max_command_output_chars"])
+        max_entries = int(profile["max_dir_entries"])
+        max_lines = int(profile["max_read_lines"])
         timeout = self.config.get("command_timeout", 30)
         blocked = self.config.get("blocked_commands", ["rm -rf", "mkfs", "dd if="])
 
         try:
             if name == "list_dir":
-                return list_dir(args.get("path", "."), roots)
+                return list_dir(args.get("path", "."), roots, max_entries=max_entries)
             elif name == "find_similar_files":
                 return find_similar_files(args.get("query", ""), args.get("root", roots[0]), roots)
             elif name == "read_file":
@@ -163,6 +264,8 @@ class AgentEngine:
                     roots,
                     int(args.get("start_line", 1)),
                     int(args.get("end_line", 100)),
+                    max_lines=max_lines,
+                    max_bytes=max_f,
                 )
             elif name == "stat_file":
                 return stat_file(args.get("path", ""), roots)
@@ -312,7 +415,16 @@ class AgentEngine:
         self.scratchpad.add_prompt(user_prompt)
 
         # 1. Recall Long-Term Memory (RAG)
-        memory_ctx, recalled_items = get_memory_context(self.memory_store, user_prompt, project_root, top_k=3)
+        profile = self._active_context_profile()
+        ctx_window = int(profile["context_window"])
+        small_ctx = profile["id"] == "low"
+        memory_ctx, recalled_items = get_memory_context(
+            self.memory_store,
+            user_prompt,
+            project_root,
+            top_k=int(profile["memory_top_k"]),
+            max_chars=int(profile["memory_max_chars"]),
+        )
         if recalled_items:
             yield {"type": "memory_recalled", "items": recalled_items}
 
@@ -324,24 +436,50 @@ class AgentEngine:
 
         # ── Fast Path: Direct Single-Response Execution ──
         if route == "DIRECT":
+            prior_turns = self._recent_conversation_messages(profile)
             direct_history = [
                 {"role": "system", "content": self._build_full_system_prompt(memory_ctx)},
+                *prior_turns,
                 {"role": "user", "content": user_prompt},
             ]
+            last_turn_had_tools = False
+            empty_recoveries = 0
+            final_direct_response = ""
 
-            for _ in range(self.executor_agent.max_turns_direct):
+            for turn_idx in range(self.executor_agent.max_turns_direct):
                 if self.is_interrupted:
                     yield {"type": "interrupted", "message": "Execution halted by user."}
                     break
 
+                direct_history, evicted, est_tokens = fit_messages_to_budget(
+                    direct_history,
+                    context_window=ctx_window,
+                    tools=TOOLS_SCHEMA,
+                    trigger_pct=float(profile["trigger_pct"]),
+                    target_pct=float(profile["target_pct"]),
+                )
+                if evicted > 0:
+                    yield {
+                        "type": "status",
+                        "message": f"Compacted {evicted} older message(s) to stay within {profile['label']} context (~{est_tokens} tokens).",
+                    }
+                safe_max_tokens = compute_safe_max_tokens(
+                    est_tokens,
+                    ctx_window,
+                    requested_max_tokens=int(profile["default_max_output"]),
+                )
+
                 current_text = []
                 tool_calls = []
+                finish_reason = None
 
-                for chunk in self.provider.chat_stream(
+                for chunk in call_chat_stream(
+                    self.provider,
                     direct_history,
                     tools=TOOLS_SCHEMA,
                     temperature=0.7,
-                    enable_thinking=self.config.get("enable_thinking", True),
+                    enable_thinking=self.config.get("enable_thinking", False if small_ctx else True),
+                    max_tokens=safe_max_tokens,
                 ):
                     if self.is_interrupted:
                         break
@@ -353,6 +491,8 @@ class AgentEngine:
                         yield {"type": "thinking", "content": chunk.get("content", "")}
                     elif chunk_type == "tool_call":
                         tool_calls.append(chunk.get("tool_call"))
+                    elif chunk_type == "done":
+                        finish_reason = chunk.get("finish_reason")
                     elif chunk_type == "error":
                         yield {"type": "error", "error": chunk.get("error", "Unknown error")}
                         return
@@ -363,7 +503,10 @@ class AgentEngine:
                     break
 
                 accumulated_text = "".join(current_text).strip()
+                if accumulated_text:
+                    final_direct_response = accumulated_text
                 if tool_calls:
+                    last_turn_had_tools = True
                     direct_history.append({"role": "assistant", "content": accumulated_text, "tool_calls": tool_calls})
                     for tc in tool_calls:
                         if self.is_interrupted:
@@ -376,22 +519,90 @@ class AgentEngine:
                         except Exception:
                             args = {}
                         result = yield from self._run_tool_with_hitl(name, args, tc)
+                        self.scratchpad.add_evidence([_summarize_tool_result(name, result)])
                         direct_history.append({
                             "role": "tool",
                             "tool_call_id": tc.get("id", self._next_action_id(name)),
                             "name": name,
                             "content": json.dumps(result, ensure_ascii=False),
                         })
+                elif not accumulated_text and empty_recoveries < 1:
+                    # Model ended on thinking / length limit without text or tool calls — nudge once
+                    empty_recoveries += 1
+                    last_turn_had_tools = False
+                    reason_hint = "hit max output length while thinking" if finish_reason == "length" else "returned no final text"
+                    yield {
+                        "type": "status",
+                        "message": f"Model {reason_hint} — requesting direct final answer...",
+                    }
+                    direct_history.append({
+                        "role": "user",
+                        "content": "Please provide your final answer directly now based on the information gathered above.",
+                    })
+                    continue
                 else:
+                    last_turn_had_tools = False
                     break
 
+            # Guaranteed final synthesis turn if we exhausted max_turns_direct right after tool calls
+            if last_turn_had_tools and not self.is_interrupted:
+                yield {
+                    "type": "status",
+                    "message": f"Reached tool-call limit ({self.executor_agent.max_turns_direct} turns) — generating final answer...",
+                }
+                direct_history.append({
+                    "role": "user",
+                    "content": "You have reached the tool-call limit for this turn. Using everything gathered above, write a complete, clear final answer now.",
+                })
+                direct_history, _, est_tokens = fit_messages_to_budget(
+                    direct_history,
+                    context_window=ctx_window,
+                    tools=None,
+                    trigger_pct=float(profile["trigger_pct"]),
+                    target_pct=float(profile["target_pct"]),
+                )
+                safe_max_tokens = compute_safe_max_tokens(
+                    est_tokens,
+                    ctx_window,
+                    requested_max_tokens=int(profile["default_max_output"]),
+                )
+                synth_parts = []
+                for chunk in call_chat_stream(
+                    self.provider,
+                    direct_history,
+                    tools=None,
+                    temperature=0.5,
+                    enable_thinking=False,
+                    max_tokens=safe_max_tokens,
+                ):
+                    if self.is_interrupted:
+                        break
+                    chunk_type = chunk.get("type")
+                    if chunk_type == "token":
+                        synth_parts.append(chunk.get("content", ""))
+                        yield {"type": "token", "content": chunk.get("content", "")}
+                    elif chunk_type == "thinking":
+                        yield {"type": "thinking", "content": chunk.get("content", "")}
+                    elif chunk_type == "error":
+                        yield {"type": "error", "error": chunk.get("error", "Unknown error")}
+                        return
+                    elif chunk_type == "status":
+                        yield {"type": "status", "message": chunk.get("message", "")}
+                if synth_parts:
+                    final_direct_response = "".join(synth_parts).strip()
+
+            if final_direct_response:
+                self._record_conversation_turn(user_prompt, final_direct_response)
             yield {"type": "complete", "timestamp": datetime.datetime.now().isoformat()}
             return
 
         # ── Multi-Agent Collaborative Planning & Execution Path ──
         plan_res = None
         snapshot = self._snapshot_workspace()
-        scratch_txt = self.scratchpad.path.read_text(encoding="utf-8") if self.scratchpad.path.exists() else ""
+        scratch_txt = self.scratchpad.build_agent_view(max_chars=int(profile["scratchpad_max_chars"]))
+        recent_chat_summary = self._format_recent_conversation(profile)
+        if recent_chat_summary:
+            scratch_txt = f"{scratch_txt}\n\n## Recent Conversation History\n{recent_chat_summary}"
 
         if self.config.get("scope_assessment", {}).get("enabled", True):
             yield {"type": "planner_start"}
@@ -402,7 +613,10 @@ class AgentEngine:
                 scratchpad_context=scratch_txt,
                 memory_context=memory_ctx,
                 tool_runner=lambda n, a, tc: self._run_tool_with_hitl(n, a, tc, readonly_for_subagent=True),
-                enable_discovery_tools=bool(self.config.get("planner_discovery_tools", True)),
+                enable_discovery_tools=bool(
+                    self.config.get("planner_discovery_tools", profile["planner_discovery_default"])
+                ),
+                context_window=ctx_window,
             )
 
         if not plan_res or not plan_res.get("subtasks"):
@@ -599,9 +813,14 @@ class AgentEngine:
                     subtask=subtask,
                     tool_runner=lambda n, a, tc: self._run_tool_with_hitl(n, a, tc, readonly_for_subagent=False),
                     prior_evidence=self.scratchpad.evidence,
+                    prior_conversation=self._recent_conversation_messages(profile),
                     retry_guidance=retry_guidance,
-                    enable_thinking=self.config.get("enable_thinking", True),
+                    enable_thinking=self.config.get("enable_thinking", False if small_ctx else True),
                     is_interrupted_fn=lambda: self.is_interrupted,
+                    context_window=ctx_window,
+                    trigger_pct=float(profile["trigger_pct"]),
+                    target_pct=float(profile["target_pct"]),
+                    max_output_tokens=int(profile["default_max_output"]),
                 )
 
                 if report.get("provider_error"):
@@ -632,6 +851,7 @@ class AgentEngine:
                     report=report,
                     original_request=user_prompt,
                     tool_runner=lambda n, a, tc: self._run_tool_with_hitl(n, a, tc, readonly_for_subagent=True),
+                    context_window=ctx_window,
                 )
 
                 satisfied = bool(verdict.get("satisfied", True))
@@ -704,6 +924,10 @@ class AgentEngine:
             elif not replanned_this_step:
                 self.scratchpad.mark_failed(sid)
                 failed_ids.add(sid)
+
+        # Record completed turn in session chat memory
+        if overall_solution:
+            self._record_conversation_turn(user_prompt, overall_solution)
 
         # Session Complete & Harvest Memory RAG
         harvest_session_memory(

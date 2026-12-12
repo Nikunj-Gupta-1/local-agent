@@ -12,8 +12,17 @@ const emptyState = document.getElementById("emptyState");
 const projectPill = document.getElementById("projectPill");
 const activeProjectName = document.getElementById("activeProjectName");
 const currentProviderBadge = document.getElementById("currentProviderBadge");
-const headerModelSelect = document.getElementById("headerModelSelect");
+const headerProviderSelect = document.getElementById("headerProviderSelect");
+const headerModelInput = document.getElementById("headerModelInput");
+const headerModelList = document.getElementById("headerModelList");
+const quickEndpointLabel = document.getElementById("quickEndpointLabel");
+const quickEndpointInput = document.getElementById("quickEndpointInput");
+const quickConnectBtn = document.getElementById("quickConnectBtn");
+const quickConnStatus = document.getElementById("quickConnStatus");
+const quickThinkingToggle = document.getElementById("quickThinkingToggle");
+const quickCriticToggle = document.getElementById("quickCriticToggle");
 const fileList = document.getElementById("fileList");
+let activeContextMode = "normal";
 
 // Modals & Drawers
 const settingsModal = document.getElementById("settingsModal");
@@ -45,6 +54,103 @@ document.querySelectorAll(".mode-btn").forEach((btn) => {
   });
 });
 
+// Context mode selector buttons
+document.querySelectorAll(".ctx-btn").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    activeContextMode = btn.dataset.ctx;
+    document.querySelectorAll(".ctx-btn").forEach((b) => b.classList.toggle("active", b.dataset.ctx === activeContextMode));
+    const cfgCtxSel = document.getElementById("cfgContextMode");
+    if (cfgCtxSel) cfgCtxSel.value = activeContextMode;
+    await fetch("/api/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ context_mode: activeContextMode }),
+    });
+  });
+});
+
+// Header provider switcher
+headerProviderSelect.addEventListener("change", async () => {
+  const prov = headerProviderSelect.value;
+  document.getElementById("cfgProvider").value = prov;
+  const preferredModel = preferredModelFor(prov);
+  headerModelInput.value = preferredModel;
+  await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider: prov, model: preferredModel }),
+  });
+  await loadConfig();
+  await refreshModels();
+});
+
+// Quick Thinking & Critic toggles
+quickThinkingToggle.addEventListener("change", () => {
+  fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ enable_thinking: quickThinkingToggle.checked }),
+  });
+});
+
+quickCriticToggle.addEventListener("change", () => {
+  const sat = Object.assign({}, activeConfig.satisfaction_loop || {}, { enabled: quickCriticToggle.checked });
+  activeConfig.satisfaction_loop = sat;
+  fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ satisfaction_loop: sat }),
+  });
+});
+
+// Quick Host / URL connect button + Enter key
+async function quickConnectEndpoint() {
+  const prov = headerProviderSelect.value;
+  const rawUrl = quickEndpointInput.value.trim();
+  quickConnStatus.innerHTML = '<span style="color: var(--accent-cyan);">Connecting...</span>';
+
+  const savePayload = { provider: prov };
+  if (prov === "magnitude" && rawUrl) savePayload.magnitude_url = rawUrl;
+  else if ((prov === "openai_compatible" || prov === "lmstudio") && rawUrl) savePayload.openai_base_url = rawUrl;
+  else if (prov === "ollama" && rawUrl) savePayload.ollama_url = rawUrl;
+
+  const saveRes = await fetch("/api/config", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(savePayload),
+  });
+  const saveData = await saveRes.json();
+  if (saveData.ok && saveData.config) {
+    activeConfig = saveData.config;
+    syncQuickEndpointBar(prov);
+  }
+
+  const testRes = await fetch("/api/providers/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ provider: prov }),
+  });
+  const testData = await testRes.json();
+  if (testData.ok) {
+    const models = testData.models || [];
+    populateModelDatalist(models, headerModelInput.value || preferredModelFor(prov));
+    if ((!headerModelInput.value || headerModelInput.value === "default" || headerModelInput.value === "local-model") && models.length > 0) {
+      headerModelInput.value = models[0];
+    }
+    quickConnStatus.innerHTML = `<span style="color: var(--accent-green);">● Connected (${models.length} model${models.length === 1 ? "" : "s"})</span>`;
+  } else {
+    quickConnStatus.innerHTML = `<span style="color: var(--accent-red);">● ${escapeHtml(testData.message || "Failed")}</span>`;
+  }
+}
+
+quickConnectBtn.addEventListener("click", quickConnectEndpoint);
+quickEndpointInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    quickConnectEndpoint();
+  }
+});
+
 // ── Startup & Initialization ──
 async function init() {
   await loadConfig();
@@ -65,16 +171,71 @@ async function loadConfig() {
   }
 }
 
-function updateUIWithConfig(data) {
-  const prov = (data.active_provider || "ollama").toLowerCase();
-  currentProviderBadge.textContent = prov.toUpperCase();
-  currentProviderBadge.className = `provider-badge ${prov}`;
+function preferredModelFor(prov) {
+  if (prov === "magnitude") return activeConfig.magnitude_model || activeConfig.model || "default";
+  if (prov === "openai_compatible" || prov === "lmstudio") return activeConfig.lm_model || activeConfig.model || "local-model";
+  if (prov === "gemini") return activeConfig.gemini_model || "gemini-2.5-flash";
+  if (prov === "nvidia") return activeConfig.nvidia_model || "nvidia/nemotron-3-ultra-550b-a55b";
+  return activeConfig.ollama_model || activeConfig.model || "gemma4-e4b-64k:latest";
+}
 
-  // Mode
+function syncQuickEndpointBar(prov) {
+  quickEndpointInput.disabled = false;
+  if (prov === "magnitude") {
+    quickEndpointLabel.textContent = "Magnitude IP / URL:";
+    quickEndpointInput.value = activeConfig.magnitude_url || "http://10.30.90.212:10100/inference/v1";
+  } else if (prov === "openai_compatible" || prov === "lmstudio") {
+    quickEndpointLabel.textContent = "API Base URL:";
+    quickEndpointInput.value = activeConfig.openai_base_url || "http://localhost:1234/v1";
+  } else if (prov === "ollama") {
+    quickEndpointLabel.textContent = "Ollama URL:";
+    quickEndpointInput.value = activeConfig.ollama_url || "http://127.0.0.1:11434";
+  } else if (prov === "gemini") {
+    quickEndpointLabel.textContent = "Endpoint:";
+    quickEndpointInput.value = "Google Gemini Cloud API";
+    quickEndpointInput.disabled = true;
+  } else if (prov === "nvidia") {
+    quickEndpointLabel.textContent = "Endpoint:";
+    quickEndpointInput.value = activeConfig.nvidia_url || "https://integrate.api.nvidia.com/v1";
+    quickEndpointInput.disabled = true;
+  }
+}
+
+function populateModelDatalist(models, selectedModel) {
+  headerModelList.innerHTML = "";
+  const merged = Array.from(new Set([selectedModel, ...(models || [])].filter(Boolean)));
+  merged.forEach((m) => {
+    const opt = document.createElement("option");
+    opt.value = m;
+    headerModelList.appendChild(opt);
+  });
+  if (selectedModel) {
+    headerModelInput.value = selectedModel;
+  }
+}
+
+function updateUIWithConfig(data) {
+  let prov = (data.active_provider || "ollama").toLowerCase();
+  if (prov === "lmstudio") prov = "openai_compatible";
+  currentProviderBadge.textContent = prov === "openai_compatible" ? "OPENAI API" : prov.toUpperCase();
+  currentProviderBadge.className = `provider-badge ${prov}`;
+  headerProviderSelect.value = prov;
+
+  // Context Mode
+  activeContextMode = (data.context_mode || activeConfig.context_mode || "normal").toLowerCase();
+  document.querySelectorAll(".ctx-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.ctx === activeContextMode);
+  });
+
+  // Safety Mode
   const mode = data.safety_mode || "safe";
   document.querySelectorAll(".mode-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.mode === mode);
   });
+
+  // Quick toggles
+  quickThinkingToggle.checked = activeConfig.enable_thinking !== false;
+  quickCriticToggle.checked = !(activeConfig.satisfaction_loop && activeConfig.satisfaction_loop.enabled === false);
 
   // Project root
   if (data.workspace_roots && data.workspace_roots.length > 0) {
@@ -85,37 +246,34 @@ function updateUIWithConfig(data) {
 
   // Populate settings form
   document.getElementById("cfgProvider").value = prov;
+  document.getElementById("cfgContextMode").value = activeContextMode;
   document.getElementById("cfgGeminiKey").value = activeConfig.gemini_api_key || "";
   document.getElementById("cfgGeminiModel").value = activeConfig.gemini_model || "gemini-2.5-flash";
   document.getElementById("cfgNvidiaKey").value = activeConfig.nvidia_api_key || "";
   document.getElementById("cfgNvidiaModel").value = activeConfig.nvidia_model || "nvidia/nemotron-3-ultra-550b-a55b";
   document.getElementById("cfgOllamaUrl").value = activeConfig.ollama_url || "http://127.0.0.1:11434";
-  document.getElementById("cfgOllamaModel").value = activeConfig.model || "gemma4-e4b-64k:latest";
+  document.getElementById("cfgOllamaModel").value = activeConfig.ollama_model || activeConfig.model || "gemma4-e4b-64k:latest";
+  document.getElementById("cfgMagnitudeUrl").value = activeConfig.magnitude_url || "http://10.30.90.212:10100/inference/v1";
+  document.getElementById("cfgMagnitudeKey").value = activeConfig.magnitude_api_key || "";
+  document.getElementById("cfgMagnitudeModel").value = activeConfig.magnitude_model || "default";
   document.getElementById("cfgLmUrl").value = activeConfig.openai_base_url || "http://localhost:1234/v1";
+  document.getElementById("cfgLmKey").value = activeConfig.openai_api_key || "";
   document.getElementById("cfgLmModel").value = activeConfig.lm_model || "local-model";
+
+  syncQuickEndpointBar(prov);
+  populateModelDatalist([], preferredModelFor(prov));
 }
 
 async function refreshModels() {
   try {
-    const prov = document.getElementById("cfgProvider").value || "ollama";
+    const prov = headerProviderSelect.value || "ollama";
     const res = await fetch(`/api/providers/models?provider=${prov}`);
     const data = await res.json();
-    headerModelSelect.innerHTML = "";
+    const preferredModel = preferredModelFor(prov);
     if (data.ok && data.models && data.models.length > 0) {
-      data.models.forEach((m) => {
-        const opt = document.createElement("option");
-        opt.value = m;
-        opt.textContent = m;
-        headerModelSelect.appendChild(opt);
-      });
-      if (activeConfig.model) {
-        headerModelSelect.value = activeConfig.model;
-      }
+      populateModelDatalist(data.models, preferredModel);
     } else {
-      const opt = document.createElement("option");
-      opt.value = activeConfig.model || "default";
-      opt.textContent = activeConfig.model || "default";
-      headerModelSelect.appendChild(opt);
+      populateModelDatalist([], preferredModel);
     }
   } catch (e) {
     console.warn("Could not fetch models:", e);
@@ -155,9 +313,14 @@ window.testProvider = async function (provider) {
   } else if (provider === "ollama") {
     payload.ollama_url = document.getElementById("cfgOllamaUrl").value;
     payload.model = document.getElementById("cfgOllamaModel").value;
-  } else if (provider === "lmstudio") {
-    payload.openai_base_url = document.getElementById("cfgLmUrl").value;
-    payload.model = document.getElementById("cfgLmModel").value;
+  } else if (provider === "magnitude") {
+    payload.magnitude_url = document.getElementById("cfgMagnitudeUrl").value.trim();
+    payload.magnitude_api_key = document.getElementById("cfgMagnitudeKey").value.trim();
+    payload.magnitude_model = document.getElementById("cfgMagnitudeModel").value.trim() || "default";
+  } else if (provider === "openai_compatible" || provider === "lmstudio") {
+    payload.openai_base_url = document.getElementById("cfgLmUrl").value.trim();
+    payload.openai_api_key = document.getElementById("cfgLmKey").value.trim();
+    payload.model = document.getElementById("cfgLmModel").value.trim();
   }
 
   try {
@@ -167,13 +330,19 @@ window.testProvider = async function (provider) {
       body: JSON.stringify(payload),
     });
     const data = await res.json();
+    if (data.normalized_url && provider === "magnitude") {
+      document.getElementById("cfgMagnitudeUrl").value = data.normalized_url;
+    } else if (data.normalized_url && (provider === "openai_compatible" || provider === "lmstudio")) {
+      document.getElementById("cfgLmUrl").value = data.normalized_url;
+    }
     if (data.ok) {
-      statusEl.innerHTML = `<span style="color: var(--accent-green);">✓ ${data.message}</span>`;
+      const modelsPreview = data.models && data.models.length ? ` (${data.models.slice(0, 4).join(", ")})` : "";
+      statusEl.innerHTML = `<span style="color: var(--accent-green);">✓ ${escapeHtml(data.message)}${escapeHtml(modelsPreview)}</span>`;
     } else {
-      statusEl.innerHTML = `<span style="color: var(--accent-red);">✗ ${data.message}</span>`;
+      statusEl.innerHTML = `<span style="color: var(--accent-red);">✗ ${escapeHtml(data.message)}</span>`;
     }
   } catch (e) {
-    statusEl.innerHTML = `<span style="color: var(--accent-red);">✗ Error: ${e.message}</span>`;
+    statusEl.innerHTML = `<span style="color: var(--accent-red);">✗ Error: ${escapeHtml(e.message)}</span>`;
   }
 };
 
@@ -181,19 +350,27 @@ window.testProvider = async function (provider) {
 saveSettingsBtn.addEventListener("click", async () => {
   const payload = {
     provider: document.getElementById("cfgProvider").value,
-    gemini_api_key: document.getElementById("cfgGeminiKey").value,
-    gemini_model: document.getElementById("cfgGeminiModel").value,
-    nvidia_api_key: document.getElementById("cfgNvidiaKey").value,
-    nvidia_model: document.getElementById("cfgNvidiaModel").value,
-    ollama_url: document.getElementById("cfgOllamaUrl").value,
-    openai_base_url: document.getElementById("cfgLmUrl").value,
+    context_mode: document.getElementById("cfgContextMode").value,
+    gemini_api_key: document.getElementById("cfgGeminiKey").value.trim(),
+    gemini_model: document.getElementById("cfgGeminiModel").value.trim(),
+    nvidia_api_key: document.getElementById("cfgNvidiaKey").value.trim(),
+    nvidia_model: document.getElementById("cfgNvidiaModel").value.trim(),
+    ollama_url: document.getElementById("cfgOllamaUrl").value.trim(),
+    ollama_model: document.getElementById("cfgOllamaModel").value.trim(),
+    magnitude_url: document.getElementById("cfgMagnitudeUrl").value.trim() || "http://10.30.90.212:10100/inference/v1",
+    magnitude_api_key: document.getElementById("cfgMagnitudeKey").value.trim(),
+    magnitude_model: document.getElementById("cfgMagnitudeModel").value.trim() || "default",
+    openai_base_url: document.getElementById("cfgLmUrl").value.trim(),
+    openai_api_key: document.getElementById("cfgLmKey").value.trim(),
+    lm_model: document.getElementById("cfgLmModel").value.trim(),
   };
 
   const currentProv = payload.provider;
   if (currentProv === "gemini") payload.model = payload.gemini_model;
   else if (currentProv === "nvidia") payload.model = payload.nvidia_model;
-  else if (currentProv === "ollama") payload.model = document.getElementById("cfgOllamaModel").value;
-  else if (currentProv === "lmstudio") payload.model = document.getElementById("cfgLmModel").value;
+  else if (currentProv === "ollama") payload.model = payload.ollama_model;
+  else if (currentProv === "magnitude") payload.model = payload.magnitude_model;
+  else if (currentProv === "openai_compatible" || currentProv === "lmstudio") payload.model = payload.lm_model;
 
   try {
     const res = await fetch("/api/config", {
@@ -259,8 +436,9 @@ async function sendMessage() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         prompt: text,
-        provider: document.getElementById("cfgProvider").value,
-        model: headerModelSelect.value,
+        provider: headerProviderSelect.value,
+        model: headerModelInput.value.trim(),
+        context_mode: activeContextMode,
       }),
     });
 
@@ -572,7 +750,34 @@ function handleAgentEvent(event, container, refs) {
     });
   }
 
-  // 10. Task Completed
+  // 10. Status notices (Remote prefill wait, context eviction, pacing)
+  else if (type === "status") {
+    const note = document.createElement("div");
+    note.className = "memory-recall-banner";
+    note.style.cssText = "border-color: rgba(245, 158, 11, 0.35); color: #fbbf24;";
+    note.innerHTML = `<span>⏳</span><span>${escapeHtml(event.message || "")}</span>`;
+    container.appendChild(note);
+    scrollToBottom();
+  }
+
+  // 11. Errors
+  else if (type === "error") {
+    const errCard = document.createElement("div");
+    errCard.className = "tool-card";
+    errCard.style.borderColor = "var(--accent-red)";
+    errCard.innerHTML = `
+      <div class="tool-card-header" style="background: rgba(239, 68, 68, 0.1);">
+        <span style="color: var(--accent-red); font-weight: 600;">⚠️ API / Execution Error</span>
+      </div>
+      <div class="tool-card-body">
+        <div class="terminal-box" style="color: #fca5a5;">${escapeHtml(event.error || "Unknown error")}</div>
+      </div>
+    `;
+    container.appendChild(errCard);
+    scrollToBottom();
+  }
+
+  // 12. Task Completed
   else if (type === "complete") {
     if (event.scratchpad) {
       updateScratchpadFull(event.scratchpad);
@@ -593,6 +798,19 @@ stopBtn.addEventListener("click", async () => {
   await fetch("/api/interrupt", { method: "POST" });
   stopBtn.style.display = "none";
 });
+
+// New Task / Reset Session Button
+const newChatBtn = document.getElementById("newChatBtn");
+if (newChatBtn) {
+  newChatBtn.addEventListener("click", async () => {
+    await fetch("/api/session/reset", { method: "POST" });
+    messagesContainer.innerHTML = "";
+    if (emptyState) {
+      emptyState.style.display = "block";
+      messagesContainer.appendChild(emptyState);
+    }
+  });
+}
 
 // ── Modals & Drawers ──
 settingsBtn.addEventListener("click", () => settingsModal.classList.add("open"));

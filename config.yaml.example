@@ -3,20 +3,54 @@
 # Copy this file to config.yaml and edit paths and API keys
 # ─────────────────────────────────────────────────────────────────
 
-# ── model ───────────────────────────────────────────────────────
-# Run `ollama list` to confirm the exact tag on your machine.
+# ── model & providers ───────────────────────────────────────────
+# Active provider: ollama | magnitude | openai_compatible | gemini | nvidia
+provider: "ollama"
+
+# Selectable Context Mode:
+#   "low"    -> 16k window (tight file/cmd caps, early eviction, ideal for 16k models)
+#   "normal" -> 64k window (balanced, ideal for 64k models)
+#   "high"   -> 128k+ window (large / cloud context models)
+context_mode: "normal"
+
+# Local Ollama — run `ollama list` to confirm the exact tag on your machine.
 # Common variants: gemma4:latest  gemma4:8b  gemma4:8b-instruct-q4_K_M
 model: "gemma4-e4b-64k:latest"
 ollama_url: "http://127.0.0.1:11434"
+
+# Remote / Local Magnitude Configuration (OpenAI-compatible /inference/v1 on port 10100)
+# You can enter just the remote IP (e.g. "10.30.90.212") in the GUI/CLI and it auto-expands.
+magnitude_url: "http://<REMOTE_IP>:10100/inference/v1"
+magnitude_api_key: ""
+magnitude_model: "default"         # Exact model ID from /inference/v1/models, or "default"
+
+# Remote/slow-model HTTP timeouts & retry settings
+connect_timeout: 15                # Seconds for /models check and initial TCP connect
+read_timeout: 600                  # Long prefill / TTFT safety on ~10 tok/sec hardware
+overload_max_retries: 4            # Auto-retry Magnitude HTTP 503/429 overload & HTTP 500 prefix-cache errors
+overload_retry_delay: 1.5          # Initial backoff seconds (doubles up to 10s)
+
+# Turn limits (guaranteed final synthesis turn runs if limit is reached)
+max_turns_direct: 15
+max_turns_subtask: 15
+
+# Optional: set true if your backend supports chat_template_kwargs={"enable_thinking": false}
+# (automatically retries without it if the server rejects unknown fields with HTTP 400)
+send_thinking_control: false
 
 # NVIDIA NIM Configuration (if using NVIDIA provider)
 nvidia_url: "https://integrate.api.nvidia.com/v1"
 nvidia_api_key: ""  # Paste your NVIDIA API key here to skip startup prompts
 
-# Context Window (e.g. 65536 for Gemma 4 8B, or 16384 for Nemotron NIM)
+# LM Studio / Generic OpenAI-Compatible Endpoint
+openai_base_url: "http://localhost:1234/v1"
+openai_api_key: ""
+lm_model: "local-model"
+
+# Context Window for non-Magnitude providers (e.g. 65536 for Gemma 4 8B)
 context_window: 65536
 
-# Set to true to let the model surface the reasoning/thinking trace
+# Set to false on slow/16k models to avoid wasting tokens & time on thinking traces
 enable_thinking: true
 
 # ── workspace ────────────────────────────────────────────────────
@@ -72,18 +106,22 @@ debug_level: 2
 # ── scope assessment (planner pass) ─────────────────────────────────────────
 # Before executing a task, ask the LLM to estimate complexity and decompose it
 # into sub-tasks that each fit within context_budget_pct of the context window.
+# On 16k models, keeping planning ON gives each subtask a fresh context slate.
 scope_assessment:
   enabled: true
   context_budget_pct: 0.50   # Each sub-task targets ≤ 50% of context_window
-  max_subtasks: 20            # Safety cap on decomposition
+  max_subtasks: 6            # Keep small on slow (~10 tok/s) models
+
+# Set false on slow remote models to skip extra discovery LLM rounds before planning
+planner_discovery_tools: false
 
 
 # ── satisfaction / completion loop ───────────────────────────────────────────
 # After each sub-task, run a lightweight evaluation pass.
-# If the result is incomplete, retry with a focused prompt.
+# Tip for ~10 tok/sec models: set enabled: false to skip CriticAgent + retry overhead.
 satisfaction_loop:
   enabled: true
-  max_retries: 4              # Per sub-task
+  max_retries: 2              # Per sub-task
   evaluator_temperature: 0.1  # Keep evaluator deterministic
 
 

@@ -138,16 +138,18 @@ class ScratchpadManager:
             self.plan = []
         self.write()
 
-    def build_agent_view(self) -> str:
+    def build_agent_view(self, max_chars: int = 2400) -> str:
         lines = [
             "## Goal",
-            self.goal or "(none)",
+            (self.goal or "(none)")[:400],
             "",
             "## User Prompts History (Session)",
         ]
-        for idx, p in enumerate(self.user_prompts, 1):
-            lines.append(f"{idx}. {p}")
-        if not self.user_prompts:
+        recent_prompts = self.user_prompts[-4:]
+        offset = len(self.user_prompts) - len(recent_prompts)
+        for idx, p in enumerate(recent_prompts, offset + 1):
+            lines.append(f"{idx}. {p[:220]}")
+        if not recent_prompts:
             lines.append("_(none yet)_")
 
         lines.extend(["", "## Plan Progress"])
@@ -165,30 +167,37 @@ class ScratchpadManager:
             lines.append("_(no structured plan — single task mode)_")
 
         lines.extend(["", "## Files Created/Modified"])
-        for f in sorted(self.files):
+        sorted_files = sorted(self.files)
+        for f in sorted_files[:25]:
             lines.append(f"- `{f}`")
-        if not self.files:
+        if len(sorted_files) > 25:
+            lines.append(f"- _(... and {len(sorted_files) - 25} more files)_")
+        if not sorted_files:
             lines.append("_(none yet)_")
 
         lines.extend(["", "## Key Discoveries"])
-        for d in self.discoveries:
-            lines.append(f"- {d}")
+        for d in self.discoveries[-6:]:
+            lines.append(f"- {d[:240]}")
         if not self.discoveries:
             lines.append("_(none yet)_")
 
         lines.extend(["", "## Verified Tool Evidence"])
-        for e in self.evidence[-8:]:
-            lines.append(f"- {e}")
+        for e in self.evidence[-6:]:
+            lines.append(f"- {e[:240]}")
         if not self.evidence:
             lines.append("_(none yet)_")
 
         lines.extend(["", "## Notes / Warnings"])
-        for n in self.notes:
-            lines.append(f"- {n}")
+        for n in self.notes[-5:]:
+            lines.append(f"- {n[:200]}")
         if not self.notes:
             lines.append("_(none yet)_")
 
-        return "\n".join(lines)
+        rendered = "\n".join(lines)
+        if max_chars > 0 and len(rendered) > max_chars:
+            suffix = "\n... _(scratchpad truncated to fit context budget)_"
+            rendered = rendered[: max(200, max_chars - len(suffix))] + suffix
+        return rendered
 
     def write(self):
         lines = [

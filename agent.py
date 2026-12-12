@@ -8,6 +8,18 @@ from tools.shell  import run_command
 from tools.writer import write_file
 from tools.editing import edit_file_lines
 from tools.notify import alert_user
+from core.providers.openai_compatible_provider import (
+    MagnitudeProvider,
+    OpenAICompatibleProvider,
+    normalize_magnitude_url,
+    normalize_openai_base_url,
+)
+from core.context import (
+    CONTEXT_PROFILES,
+    fit_messages_to_budget,
+    compute_safe_max_tokens,
+    get_context_profile,
+)
 
 # ── config ────────────────────────────────────────────────────────────────────
 CFG_PATH = Path(__file__).parent / "config.yaml"
@@ -566,8 +578,10 @@ def maybe_evict(messages: list) -> list:
     return messages
 
 # ── AI Provider Configuration ─────────────────────────────────────────────────
-PROVIDER = "ollama"  # "ollama" or "nvidia"
+PROVIDER = "ollama"  # "ollama", "nvidia", "magnitude", or "openai_compatible"
 NVIDIA_API_KEY = ""
+REMOTE_PROVIDER = None
+ACTIVE_CONTEXT_PROFILE = None
 
 def call_nvidia_nim(messages: list, temperature: float = 1.0, tools: list = None) -> dict:
     url = f"{CFG.get('nvidia_url', 'https://integrate.api.nvidia.com/v1')}/chat/completions"
@@ -642,9 +656,78 @@ def call_nvidia_nim(messages: list, temperature: float = 1.0, tools: list = None
             print(warn(f"\n  [NVIDIA NIM] Attempt {attempt + 1} failed: {e}. Retrying... (Attempt {attempt+1}/{max_retries})"))
     return {}
 
+def call_remote_provider(messages: list, temperature: float = 1.0, tools: list = None) -> dict:
+    global REMOTE_PROVIDER
+    if REMOTE_PROVIDER is None:
+        REMOTE_PROVIDER = (
+            MagnitudeProvider(CFG)
+            if PROVIDER == "magnitude"
+            else OpenAICompatibleProvider(CFG)
+        )
+
+    active_tools = TOOLS if tools is None else (tools if len(tools) > 0 else None)
+    profile = ACTIVE_CONTEXT_PROFILE or get_context_profile(
+        mode=CFG.get("context_mode"),
+        context_window=REMOTE_PROVIDER.context_window,
+    )
+    ctx_window = int(profile["context_window"])
+    pruned_msgs, evicted, est_tokens = fit_messages_to_budget(
+        messages,
+        context_window=ctx_window,
+        tools=active_tools,
+        trigger_pct=float(profile["trigger_pct"]),
+        target_pct=float(profile["target_pct"]),
+    )
+    if evicted > 0 and DEBUG >= 1:
+        print(warn(f"\n  [ctx] Compacted {evicted} older message(s) for {profile['label']} (~{est_tokens} tokens)"))
+
+    max_toks = compute_safe_max_tokens(
+        est_tokens,
+        ctx_window,
+        requested_max_tokens=int(profile["default_max_output"]),
+    )
+    if DEBUG >= 2:
+        print(dim(f"\n[DEBUG] → {REMOTE_PROVIDER.provider_label}  url={REMOTE_PROVIDER.url}  model={REMOTE_PROVIDER.model}  ~{est_tokens} tokens  max_tokens={max_toks}"))
+
+    content_parts = []
+    thinking_parts = []
+    tool_calls = []
+
+    for chunk in REMOTE_PROVIDER.chat_stream(
+        pruned_msgs,
+        tools=active_tools,
+        temperature=temperature,
+        enable_thinking=CFG.get("enable_thinking", False),
+        max_tokens=max_toks,
+    ):
+        ctype = chunk.get("type")
+        if ctype == "status" and DEBUG >= 1:
+            print(dim(f"  ⏳ {chunk.get('message', '')}"))
+        elif ctype == "token":
+            content_parts.append(chunk.get("content", ""))
+        elif ctype == "thinking":
+            thinking_parts.append(chunk.get("content", ""))
+        elif ctype == "tool_call":
+            tool_calls.append(chunk.get("tool_call"))
+        elif ctype == "error":
+            print(err(f"\n✗ {chunk.get('error', 'Remote provider error')}"))
+            return {}
+
+    return {
+        "message": {
+            "role": "assistant",
+            "content": "".join(content_parts),
+            "thinking": "".join(thinking_parts),
+            "tool_calls": tool_calls,
+        }
+    }
+
+
 def call_llm(messages: list, temperature: float = 1.0, tools: list = None) -> dict:
     if PROVIDER == "nvidia":
         return call_nvidia_nim(messages, temperature, tools)
+    if PROVIDER in ("magnitude", "openai_compatible"):
+        return call_remote_provider(messages, temperature, tools)
     return call_ollama(messages, temperature, tools)
 
 # ── Ollama API ────────────────────────────────────────────────────────────────
@@ -918,7 +1001,7 @@ def run_turn(user_input: str, history: list) -> list:
                 }
                 if tc_id:
                     tool_msg["tool_call_id"] = tc_id
-                elif PROVIDER == "nvidia":
+                elif PROVIDER in ("nvidia", "magnitude", "openai_compatible"):
                     tool_msg["tool_call_id"] = f"call_{name}_{calls.index(tc)}"
                 
                 tool_msg["name"] = name
@@ -1315,8 +1398,24 @@ Return ONLY the refined prompt (as a detailed markdown document). Do NOT include
 
 
 # ── main ──────────────────────────────────────────────────────────────────────
+def _prompt_context_mode(default_mode: str = "normal") -> dict:
+    print(f"\n  {bold('Select Context Window Mode:')}")
+    print("    [1] Low (16k)      — tight file limits & early eviction (for 16k models)")
+    print("    [2] Normal (64k)   — balanced (for 64k models)")
+    print("    [3] High (128k+)   — large / cloud context models")
+    def_num = {"low": "1", "normal": "2", "high": "3"}.get(default_mode, "2")
+    ans = input(bold(f"  Context mode [1-3] (default: {def_num}): ")).strip() or def_num
+    mode_id = {"1": "low", "2": "normal", "3": "high"}.get(ans, default_mode)
+    profile = get_context_profile(mode=mode_id)
+    CFG["context_mode"] = profile["id"]
+    CFG["context_window"] = profile["context_window"]
+    CFG["max_file_bytes"] = profile["max_file_bytes"]
+    CFG["max_command_output_chars"] = profile["max_command_output_chars"]
+    return profile
+
+
 def main():
-    global PROVIDER, NVIDIA_API_KEY
+    global PROVIDER, NVIDIA_API_KEY, REMOTE_PROVIDER, ACTIVE_CONTEXT_PROFILE
     Path(CFG["output_dir"]).mkdir(parents=True, exist_ok=True)
 
     print(f"\n{bold('╔══════════════════════════════════════════════════════╗')}")
@@ -1326,10 +1425,15 @@ def main():
     print(f"      Model  : {dim(CFG.get('model', 'gemma4-e4b-64k:latest'))}")
     print("  [2] NVIDIA NIM")
     print(f"      Model  : {dim('nvidia/nemotron-3-ultra-550b-a55b')}")
+    print("  [3] Magnitude (Remote / Local Server)")
+    print(f"      URL    : {dim(CFG.get('magnitude_url', 'http://10.30.90.212:10100/inference/v1'))}")
+    print(f"      Model  : {dim(CFG.get('magnitude_model', 'default'))}")
+    print("  [4] Custom / Any OpenAI-Compatible API (LM Studio, vLLM, OpenRouter...)")
+    print(f"      URL    : {dim(CFG.get('openai_base_url', 'http://localhost:1234/v1'))}")
     print("")
     
     try:
-        choice = input(bold("Select provider [1-2] (default: 1): ")).strip()
+        choice = input(bold("Select provider [1-4] (default: 1): ")).strip()
     except (KeyboardInterrupt, EOFError):
         print("\nBye!")
         sys.exit(0)
@@ -1361,6 +1465,82 @@ def main():
                 print(err("  Error: NVIDIA API Key is required for NIM."))
                 sys.exit(1)
             NVIDIA_API_KEY = key_input
+    elif choice in ("3", "4"):
+        is_mag = (choice == "3")
+        PROVIDER = "magnitude" if is_mag else "openai_compatible"
+        default_url = (
+            CFG.get("magnitude_url", "http://10.30.90.212:10100/inference/v1")
+            if is_mag
+            else CFG.get("openai_base_url", "http://localhost:1234/v1")
+        )
+        default_key = (
+            (os.environ.get("MAGNITUDE_API_KEY") or CFG.get("magnitude_api_key", ""))
+            if is_mag
+            else (os.environ.get("OPENAI_API_KEY") or CFG.get("openai_api_key", ""))
+        )
+        default_model = CFG.get("magnitude_model", "default") if is_mag else CFG.get("lm_model", "local-model")
+
+        try:
+            prompt_lbl = "Magnitude IP or Base URL" if is_mag else "OpenAI-Compatible Base URL"
+            url_in = input(bold(f"  {prompt_lbl} [{default_url}]: ")).strip()
+            resolved_url = (
+                normalize_magnitude_url(url_in or default_url)
+                if is_mag
+                else normalize_openai_base_url(url_in or default_url)
+            )
+            if is_mag:
+                CFG["magnitude_url"] = resolved_url
+            else:
+                CFG["openai_base_url"] = resolved_url
+
+            if not default_key:
+                key_in = input(bold("  API / Network Access Key (leave blank if none): ")).strip()
+                if is_mag:
+                    CFG["magnitude_api_key"] = key_in
+                else:
+                    CFG["openai_api_key"] = key_in
+            else:
+                if is_mag:
+                    CFG["magnitude_api_key"] = default_key
+                else:
+                    CFG["openai_api_key"] = default_key
+                print(f"  Using API key from {info('config.yaml / env')}")
+
+            # Probe /models so user can pick from discovered models OR type any custom ID
+            probe = MagnitudeProvider(CFG) if is_mag else OpenAICompatibleProvider(CFG)
+            conn = probe.test_connection()
+            discovered = conn.get("models") or []
+            if conn.get("ok"):
+                print(f"  {ok('✓')} {conn.get('message')}")
+                if discovered:
+                    print("  Available models:")
+                    for idx_m, m_id in enumerate(discovered, 1):
+                        print(f"    [{idx_m}] {m_id}")
+            else:
+                print(f"  {warn('⚠')} {conn.get('message')}")
+
+            model_in = input(bold(f"  Choose model # or type custom ID [{discovered[0] if discovered else default_model}]: ")).strip()
+            if model_in.isdigit() and 1 <= int(model_in) <= len(discovered):
+                chosen_model = discovered[int(model_in) - 1]
+            elif model_in:
+                chosen_model = model_in
+            else:
+                chosen_model = discovered[0] if discovered else default_model
+
+            ACTIVE_CONTEXT_PROFILE = _prompt_context_mode(CFG.get("context_mode") or "normal")
+        except (KeyboardInterrupt, EOFError):
+            print("\nBye!")
+            sys.exit(0)
+
+        CFG["model"] = chosen_model
+        if is_mag:
+            CFG["magnitude_model"] = chosen_model
+            CFG["magnitude_context_window"] = ACTIVE_CONTEXT_PROFILE["context_window"]
+        else:
+            CFG["lm_model"] = chosen_model
+        REMOTE_PROVIDER = MagnitudeProvider(CFG) if is_mag else OpenAICompatibleProvider(CFG)
+        REMOTE_PROVIDER.model = chosen_model
+        REMOTE_PROVIDER.context_window = ACTIVE_CONTEXT_PROFILE["context_window"]
     else:
         PROVIDER = "ollama"
 

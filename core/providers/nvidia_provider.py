@@ -62,6 +62,7 @@ class NvidiaProvider(BaseProvider):
         tools: Optional[List[Dict[str, Any]]] = None,
         temperature: float = 1.0,
         enable_thinking: bool = False,
+        max_tokens: Optional[int] = None,
     ) -> Generator[Dict[str, Any], None, None]:
         if not self.api_key:
             yield {"type": "error", "error": "NVIDIA API Key not provided. Please enter your key in Settings."}
@@ -77,7 +78,7 @@ class NvidiaProvider(BaseProvider):
             "messages": messages,
             "temperature": temperature,
             "top_p": 0.95,
-            "max_tokens": 8192,
+            "max_tokens": int(max_tokens) if max_tokens is not None else 8192,
             "stream": True,
         }
         if tools:
