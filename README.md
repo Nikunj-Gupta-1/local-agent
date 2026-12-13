@@ -1,5 +1,8 @@
 # Local Agent
 
+> [!NOTE]
+> Looking for the faster, cross-platform Rust + React/TypeScript rewrite with strict UTF-8 streaming and a Tailscale-ready desktop/mobile PWA? Check out **[Local-Agent-Rs](https://github.com/Nikunj-Gupta-1/Local-Agent-Rs)** (an AI-assisted port of this Python project).
+
 A privacy-preserving autonomous coding and workspace assistant with a native macOS CustomTkinter desktop app, an interactive terminal CLI, a modular 3-agent collaborative orchestration loop (`PlannerAgent`, `ExecutorAgent`, `CriticAgent`), persistent multi-turn session history, hybrid BM25 + vector Long-Term Memory RAG, selectable Context Window Modes (`Low 16k` / `Normal 64k` / `High 128k+`), and multi-provider AI support (**Magnitude**, **OpenRouter**, any **OpenAI-compatible `/v1` API**, **Local Ollama**, and **Google Gemini**).
 
 ![Local Agent Desktop UI — Task Plan & HITL Tool Authorization](assets/desktop_ui.jpg)
