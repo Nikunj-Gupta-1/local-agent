@@ -8,14 +8,15 @@ with SSE streaming, native function calling, and model discovery.
 import json
 import requests
 from typing import Generator, Dict, Any, List, Optional
+from core.config import get_provider_api_key, get_provider_model
 from core.providers.base import BaseProvider
 
 
 class GeminiProvider(BaseProvider):
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
-        self.api_key = config.get("gemini_api_key", "")
-        self.model = config.get("model", "gemini-2.5-flash")
+        self.api_key = get_provider_api_key(config, "gemini")
+        self.model = get_provider_model(config, "gemini")
         self.base_url = "https://generativelanguage.googleapis.com/v1beta"
 
     def test_connection(self) -> Dict[str, Any]:
@@ -164,47 +165,51 @@ class GeminiProvider(BaseProvider):
 
         try:
             r = requests.post(endpoint, json=payload, stream=True, timeout=300)
-            r.raise_for_status()
+            try:
+                r.raise_for_status()
 
-            for line in r.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                if line.startswith("data: "):
-                    data_str = line[6:].strip()
-                    try:
-                        chunk = json.loads(data_str)
-                    except Exception:
+                for line in r.iter_lines(decode_unicode=True):
+                    if not line:
                         continue
+                    if line.startswith("data: "):
+                        data_str = line[6:].strip()
+                        try:
+                            chunk = json.loads(data_str)
+                        except Exception:
+                            continue
 
-                    candidates = chunk.get("candidates", [])
-                    if not candidates:
-                        continue
-                    candidate = candidates[0]
-                    content_obj = candidate.get("content", {})
-                    parts = content_obj.get("parts", [])
+                        candidates = chunk.get("candidates", [])
+                        if not candidates:
+                            continue
+                        candidate = candidates[0]
+                        content_obj = candidate.get("content", {})
+                        parts = content_obj.get("parts", [])
 
-                    for part in parts:
-                        text = part.get("text", "")
-                        # Gemini 2.5 thinking tokens or normal text
-                        if part.get("thought", False):
-                            full_thinking.append(text)
-                            yield {"type": "thinking", "content": text}
-                        elif text:
-                            full_content.append(text)
-                            yield {"type": "token", "content": text}
+                        for part in parts:
+                            text = part.get("text", "")
+                            # Gemini 2.5 thinking tokens or normal text
+                            if part.get("thought", False):
+                                full_thinking.append(text)
+                                yield {"type": "thinking", "content": text}
+                            elif text:
+                                full_content.append(text)
+                                yield {"type": "token", "content": text}
 
-                        if "functionCall" in part:
-                            fc = part["functionCall"]
-                            tc = {
-                                "id": f"call_{fc.get('name')}_{len(accumulated_tool_calls)}",
-                                "type": "function",
-                                "function": {
-                                    "name": fc.get("name"),
-                                    "arguments": json.dumps(fc.get("args", {})),
-                                },
-                            }
-                            accumulated_tool_calls.append(tc)
-                            yield {"type": "tool_call", "tool_call": tc}
+                            if "functionCall" in part:
+                                fc = part["functionCall"]
+                                tc = {
+                                    "id": f"call_{fc.get('name')}_{len(accumulated_tool_calls)}",
+                                    "type": "function",
+                                    "function": {
+                                        "name": fc.get("name"),
+                                        "arguments": json.dumps(fc.get("args", {})),
+                                    },
+                                }
+                                accumulated_tool_calls.append(tc)
+                                yield {"type": "tool_call", "tool_call": tc}
+            finally:
+                if hasattr(r, "close"):
+                    r.close()
 
         except Exception as e:
             yield {"type": "error", "error": f"Gemini API error: {str(e)}"}

@@ -5,7 +5,7 @@ Harvester that records scratchpad discoveries, solutions, and notes
 into the persistent long-term memory store.
 """
 
-from typing import Dict, Any, List
+from typing import List
 from core.memory.store import MemoryStore
 
 

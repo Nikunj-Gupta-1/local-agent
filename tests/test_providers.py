@@ -10,7 +10,7 @@ from unittest.mock import patch
 from core.providers import get_provider
 from core.providers.ollama_provider import OllamaProvider
 from core.providers.gemini_provider import GeminiProvider
-from core.providers.nvidia_provider import NvidiaProvider
+from core.providers.openrouter_provider import OpenRouterProvider
 from core.providers.openai_compatible_provider import (
     OpenAICompatibleProvider,
     MagnitudeProvider,
@@ -64,8 +64,15 @@ class TestProviders(unittest.TestCase):
         prov_gemini = get_provider("gemini", {"gemini_api_key": "test_key"})
         self.assertIsInstance(prov_gemini, GeminiProvider)
 
-        prov_nvidia = get_provider("nvidia", {"nvidia_api_key": "test_key"})
-        self.assertIsInstance(prov_nvidia, NvidiaProvider)
+        prov_or = get_provider("openrouter", {
+            "openrouter_api_key": "sk-or-test-key",
+            "openrouter_model": "anthropic/claude-sonnet-4",
+        })
+        self.assertIsInstance(prov_or, OpenRouterProvider)
+        self.assertEqual(prov_or.url, "https://openrouter.ai/api/v1")
+        self.assertEqual(prov_or.api_key, "sk-or-test-key")
+        self.assertEqual(prov_or.model, "anthropic/claude-sonnet-4")
+        self.assertEqual(prov_or.context_window, 131072)
 
         prov_lm = get_provider("lmstudio", {"openai_base_url": "http://localhost:1234/v1"})
         self.assertIsInstance(prov_lm, OpenAICompatibleProvider)
@@ -228,6 +235,47 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(contents[1]["role"], "model")
         self.assertEqual(contents[2]["role"], "user")
         self.assertIn("functionResponse", contents[2]["parts"][0])
+
+    def test_openrouter_headers_tools_streaming_and_missing_key(self):
+        # Missing API key surfaces clear error immediately without network call
+        prov_no_key = OpenRouterProvider({"openrouter_api_key": ""})
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": ""}, clear=False):
+            prov_no_key = OpenRouterProvider({"openrouter_api_key": ""})
+            test_res = prov_no_key.test_connection()
+            self.assertFalse(test_res["ok"])
+            self.assertIn("missing", test_res["message"].lower())
+            stream_evs = list(prov_no_key.chat_stream([{"role": "user", "content": "hi"}]))
+            self.assertEqual(stream_evs[0]["type"], "error")
+
+        captured = {}
+
+        def fake_post(url, json=None, headers=None, stream=True, timeout=None):
+            captured["url"] = url
+            captured["payload"] = json
+            captured["headers"] = headers
+            return _FakeStreamResponse(
+                200,
+                ['data: {"choices":[{"delta":{"content":"hello from openrouter"}}]}', "data: [DONE]"],
+            )
+
+        prov = OpenRouterProvider({
+            "openrouter_api_key": "sk-or-v1-abc",
+            "openrouter_model": "google/gemini-2.5-flash",
+        })
+        with patch("core.providers.openai_compatible_provider.requests.post", side_effect=fake_post):
+            evs = list(
+                prov.chat_stream(
+                    [{"role": "user", "content": "hi"}],
+                    tools=[{"type": "function", "function": {"name": "list_dir"}}],
+                )
+            )
+        self.assertEqual(captured["url"], "https://openrouter.ai/api/v1/chat/completions")
+        self.assertEqual(captured["headers"]["Authorization"], "Bearer sk-or-v1-abc")
+        self.assertIn("HTTP-Referer", captured["headers"])
+        self.assertEqual(captured["headers"]["X-Title"], "Local Agent")
+        self.assertIn("tools", captured["payload"])
+        done = [e for e in evs if e["type"] == "done"][0]
+        self.assertEqual(done["content"], "hello from openrouter")
 
     def test_token_estimation(self):
         prov = OllamaProvider({})

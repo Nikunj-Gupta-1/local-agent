@@ -7,7 +7,6 @@ Unit tests for shared 16k context budgeting, token estimation, and safe eviction
 import json
 import unittest
 from core.context import (
-    CONTEXT_PROFILES,
     estimate_request_tokens,
     compute_safe_max_tokens,
     fit_messages_to_budget,

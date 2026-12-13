@@ -11,6 +11,7 @@ Uses SQLite for persistence, combining:
 import re
 import math
 import json
+import time
 import zlib
 import sqlite3
 import datetime
@@ -73,6 +74,8 @@ class MemoryStore:
         db_path: Optional[str] = None,
         ollama_url: str = "http://127.0.0.1:11434",
         auto_seed: Optional[bool] = None,
+        enable_ollama_embeddings: bool = True,
+        ollama_retry_cooldown: float = 300.0,
     ):
         if not db_path:
             base_dir = Path(__file__).resolve().parent.parent.parent / "data" / "memory"
@@ -85,6 +88,9 @@ class MemoryStore:
             should_seed = False if auto_seed is None else auto_seed
 
         self.ollama_url = ollama_url.rstrip("/")
+        self.enable_ollama_embeddings = enable_ollama_embeddings
+        self._ollama_retry_cooldown = max(0.0, float(ollama_retry_cooldown))
+        self._ollama_unavailable_until = 0.0
         self._init_db()
         if should_seed:
             self.seed_knowledge_base()
@@ -156,19 +162,28 @@ class MemoryStore:
         return added
 
     def compute_embedding(self, text: str) -> Optional[List[float]]:
-        """Fetch dense embedding from Ollama `nomic-embed-text`, or fall back to hashed trigram vector."""
-        try:
-            r = requests.post(
-                f"{self.ollama_url}/api/embeddings",
-                json={"model": "nomic-embed-text", "prompt": text},
-                timeout=1.5,
-            )
-            if r.status_code == 200:
-                emb = r.json().get("embedding")
-                if emb:
-                    return emb
-        except Exception:
-            pass
+        """
+        Fetch dense embedding from Ollama `nomic-embed-text`, or fall back to a
+        deterministic pure-Python hashed trigram vector.
+
+        Uses a cooldown circuit breaker so when local Ollama is offline (or lacks
+        `nomic-embed-text`), subsequent calls skip HTTP immediately with zero latency.
+        """
+        now = time.monotonic()
+        if self.enable_ollama_embeddings and now >= self._ollama_unavailable_until:
+            try:
+                r = requests.post(
+                    f"{self.ollama_url}/api/embeddings",
+                    json={"model": "nomic-embed-text", "prompt": text},
+                    timeout=(0.35, 1.5),
+                )
+                if r.status_code == 200:
+                    emb = r.json().get("embedding")
+                    if emb:
+                        return emb
+                self._ollama_unavailable_until = now + self._ollama_retry_cooldown
+            except Exception:
+                self._ollama_unavailable_until = now + self._ollama_retry_cooldown
         return _trigram_embedding(text)
 
     def add_memory(

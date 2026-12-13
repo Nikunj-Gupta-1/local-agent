@@ -5,33 +5,14 @@ Filesystem tools: list, search, read, stat.
 All paths are checked against config workspace_roots before access.
 """
 
-import os
-import fnmatch
-from pathlib import Path
+import datetime
 
+from tools.guards import guard_path, is_path_allowed, resolve_path
 
-# ── helpers ──────────────────────────────────────────────────────────────────
-
-def _resolve(path: str) -> Path:
-    return Path(os.path.expanduser(path)).resolve()
-
-
-def _is_allowed(path: str, roots: list[str]) -> bool:
-    """Return True only if path is inside one of the allowed workspace roots."""
-    target = _resolve(path)
-    for root in roots:
-        root_path = _resolve(root)
-        if target == root_path or root_path in target.parents:
-            return True
-    return False
-
-
-def _guard(path: str, roots: list[str]) -> Path:
-    if not _is_allowed(path, roots):
-        raise PermissionError(
-            f"Path '{path}' is outside allowed workspace roots: {roots}"
-        )
-    return _resolve(path)
+# Backward-compatible aliases
+_resolve = resolve_path
+_is_allowed = is_path_allowed
+_guard = guard_path
 
 
 # ── tools ────────────────────────────────────────────────────────────────────
@@ -132,7 +113,6 @@ def stat_file(path: str, roots: list[str]) -> dict:
     if not p.exists():
         return {"ok": False, "error": f"Path does not exist: {path}"}
     s = p.stat()
-    import datetime
     total_lines = None
     if p.is_file():
         try:

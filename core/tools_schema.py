@@ -1,8 +1,28 @@
 """
 core/tools_schema.py
 ────────────────────
-Tool JSON schemas exposed to the models.
+Tool JSON schemas exposed to the models and shared tool-call parsing helpers.
 """
+
+import json
+from typing import Any, Dict, Tuple
+
+
+def parse_tool_call(tc: Dict[str, Any]) -> Tuple[str, Dict[str, Any]]:
+    """Extract (tool_name, args_dict) defensively from an OpenAI/Ollama tool_call object."""
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "")
+    raw_args = fn.get("arguments", {})
+    if isinstance(raw_args, dict):
+        return name, raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            return name, parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return name, {}
+    return name, {}
+
 
 TOOLS_SCHEMA = [
     {

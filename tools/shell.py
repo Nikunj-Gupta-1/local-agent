@@ -7,7 +7,6 @@ to actually run it, confirm it, or block it.
 """
 
 import subprocess
-import shlex
 import time
 
 

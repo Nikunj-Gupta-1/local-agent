@@ -306,6 +306,30 @@ class TestEngine(unittest.TestCase):
             eng.reset_session()
             self.assertEqual(eng.conversation_history, [])
 
+    def test_config_max_file_bytes_and_cmd_caps_are_honored(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            big = Path(tmpdir) / "data.txt"
+            big.write_text("0123456789" * 200, encoding="utf-8")  # 2000 bytes
+            eng = AgentEngine({
+                "provider": "ollama",
+                "context_mode": "high",
+                "max_file_bytes": 500,
+                "max_command_output_chars": 40,
+                "workspace_roots": [tmpdir],
+                "output_dir": tmpdir,
+                "memory_db_path": str(Path(tmpdir) / "mem.db"),
+                "seed_knowledge_base": False,
+            })
+            res = eng._dispatch_tool("read_file", {"path": str(big)}, "a1")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["truncated"])
+            self.assertEqual(res["returned_bytes"], 500)
+
+            cmd_res = eng._dispatch_tool("run_command", {"cmd": "python3 -c \"print('X'*200)\""}, "a2")
+            self.assertTrue(cmd_res["ok"])
+            self.assertTrue(cmd_res["truncated"])
+            self.assertEqual(len(cmd_res["stdout"]), 40)
+
 
 if __name__ == "__main__":
     unittest.main()

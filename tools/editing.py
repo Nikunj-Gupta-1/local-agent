@@ -1,28 +1,8 @@
 import os
 import shutil
-from pathlib import Path
 from datetime import datetime
 
-
-def _resolve(path: str) -> Path:
-    return Path(os.path.expanduser(path)).resolve()
-
-
-def _is_allowed(path: str, roots: list[str]) -> bool:
-    target = _resolve(path)
-    for root in roots:
-        root_path = _resolve(root)
-        if target == root_path or root_path in target.parents:
-            return True
-    return False
-
-
-def _guard(path: str, roots: list[str]) -> Path:
-    if not _is_allowed(path, roots):
-        raise PermissionError(
-            f"Path '{path}' is outside allowed workspace roots: {roots}"
-        )
-    return _resolve(path)
+from tools.guards import guard_path
 
 
 def edit_file_lines(
@@ -38,7 +18,7 @@ def edit_file_lines(
     Lines are 1-indexed and inclusive.
     """
 
-    p = _guard(path, roots)
+    p = guard_path(path, roots)
 
     if not p.exists():
         return {"ok": False, "error": f"File does not exist: {path}"}

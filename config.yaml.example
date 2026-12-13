@@ -4,7 +4,7 @@
 # ─────────────────────────────────────────────────────────────────
 
 # ── model & providers ───────────────────────────────────────────
-# Active provider: ollama | magnitude | openai_compatible | gemini | nvidia
+# Active provider: ollama | magnitude | openrouter | openai_compatible | gemini
 provider: "ollama"
 
 # Selectable Context Mode:
@@ -14,9 +14,10 @@ provider: "ollama"
 context_mode: "normal"
 
 # Local Ollama — run `ollama list` to confirm the exact tag on your machine.
-# Common variants: gemma4:latest  gemma4:8b  gemma4:8b-instruct-q4_K_M
 model: "gemma4-e4b-64k:latest"
+ollama_model: "gemma4-e4b-64k:latest"
 ollama_url: "http://127.0.0.1:11434"
+ollama_embeddings: true            # Uses nomic-embed-text when available; auto-cools down offline
 
 # Remote / Local Magnitude Configuration (OpenAI-compatible /inference/v1 on port 10100)
 # You can enter just the remote IP (e.g. "10.30.90.212") in the GUI/CLI and it auto-expands.
@@ -24,30 +25,35 @@ magnitude_url: "http://<REMOTE_IP>:10100/inference/v1"
 magnitude_api_key: ""
 magnitude_model: "default"         # Exact model ID from /inference/v1/models, or "default"
 
-# Remote/slow-model HTTP timeouts & retry settings
-connect_timeout: 15                # Seconds for /models check and initial TCP connect
-read_timeout: 600                  # Long prefill / TTFT safety on ~10 tok/sec hardware
-overload_max_retries: 4            # Auto-retry Magnitude HTTP 503/429 overload & HTTP 500 prefix-cache errors
-overload_retry_delay: 1.5          # Initial backoff seconds (doubles up to 10s)
+# OpenRouter Cloud API (or set OPENROUTER_API_KEY env var)
+openrouter_url: "https://openrouter.ai/api/v1"
+openrouter_api_key: ""
+openrouter_model: "openrouter/auto"
 
-# Turn limits (guaranteed final synthesis turn runs if limit is reached)
-max_turns_direct: 15
-max_turns_subtask: 15
-
-# Optional: set true if your backend supports chat_template_kwargs={"enable_thinking": false}
-# (automatically retries without it if the server rejects unknown fields with HTTP 400)
-send_thinking_control: false
-
-# NVIDIA NIM Configuration (if using NVIDIA provider)
-nvidia_url: "https://integrate.api.nvidia.com/v1"
-nvidia_api_key: ""  # Paste your NVIDIA API key here to skip startup prompts
+# Google Gemini API (or set GEMINI_API_KEY env var)
+gemini_api_key: ""
+gemini_model: "gemini-2.5-flash"
 
 # LM Studio / Generic OpenAI-Compatible Endpoint
 openai_base_url: "http://localhost:1234/v1"
 openai_api_key: ""
 lm_model: "local-model"
 
-# Context Window for non-Magnitude providers (e.g. 65536 for Gemma 4 8B)
+# Remote/slow-model HTTP timeouts & retry settings
+connect_timeout: 15                # Seconds for /models check and initial TCP connect
+read_timeout: 600                  # Long prefill / TTFT safety on ~10 tok/sec hardware
+overload_max_retries: 4            # Auto-retry HTTP 503/429 overload & HTTP 500 prefix-cache errors
+overload_retry_delay: 1.5          # Initial backoff seconds (doubles up to 10s)
+
+# Turn limits (guaranteed final synthesis turn runs if limit is reached)
+max_turns_direct: 15
+max_turns_subtask: 15
+
+# Optional: set true if your OpenAI/Magnitude backend supports chat_template_kwargs={"enable_thinking": false}
+# (automatically retries without it once if the server rejects unknown fields with HTTP 400)
+send_thinking_control: false
+
+# Context Window fallback when context_mode is not explicitly set
 context_window: 65536
 
 # Set to false on slow/16k models to avoid wasting tokens & time on thinking traces
@@ -64,30 +70,19 @@ output_dir: "/path/to/your/workspace/output"
 # Session audit logs
 log_dir: "/path/to/your/workspace/logs/sessions"
 
-# ── limits ───────────────────────────────────────────────────────
-# Max bytes read from a single file (~64 KB default)
+# ── limits (optional upper-bound overrides on top of active context profile) ──
+# Max bytes read from a single file (clamped by min(profile_cap, max_file_bytes))
 max_file_bytes: 65536
 
-# Max characters captured from command stdout/stderr
+# Max characters captured from command stdout/stderr (clamped by min(profile_cap, max_command_output_chars))
 max_command_output_chars: 4000
 
 # Shell command timeout in seconds
 command_timeout: 30
 
 # ── safety ───────────────────────────────────────────────────────
-# These commands pause and ask you y/N before running
-confirm_commands:
-  - "mv"
-  - "cp"
-  - "pip"
-  - "npm"
-  - "brew"
-  - "chmod"
-  - "chown"
-  - "sudo"
-  - "curl"
-  - "wget"
-  - "rm"
+# HITL policy: safe | auto | strict
+safety_mode: "safe"
 
 # These are ALWAYS blocked — no confirmation offered
 blocked_commands:
@@ -99,14 +94,10 @@ blocked_commands:
 # ── debug ────────────────────────────────────────────────────────────────────
 # 0 = final answer only
 # 1 = show tool calls + results        ← recommended default
-# 2 = also show system prompt + thinking tokens
+# 2 = also show agent bus + thinking tokens
 debug_level: 2
 
-
 # ── scope assessment (planner pass) ─────────────────────────────────────────
-# Before executing a task, ask the LLM to estimate complexity and decompose it
-# into sub-tasks that each fit within context_budget_pct of the context window.
-# On 16k models, keeping planning ON gives each subtask a fresh context slate.
 scope_assessment:
   enabled: true
   context_budget_pct: 0.50   # Each sub-task targets ≤ 50% of context_window
@@ -115,17 +106,10 @@ scope_assessment:
 # Set false on slow remote models to skip extra discovery LLM rounds before planning
 planner_discovery_tools: false
 
-
 # ── satisfaction / completion loop ───────────────────────────────────────────
-# After each sub-task, run a lightweight evaluation pass.
-# Tip for ~10 tok/sec models: set enabled: false to skip CriticAgent + retry overhead.
+# After each sub-task, CriticAgent runs a verification pass.
+# Tip for slower models: toggle Critic off in the GUI or CLI (/critic off).
 satisfaction_loop:
   enabled: true
   max_retries: 2              # Per sub-task
   evaluator_temperature: 0.1  # Keep evaluator deterministic
-
-
-# ── prompt refiner pass ──────────────────────────────────────────────────────
-# Before planning, ask the LLM to refine and expand the prompt into a detailed spec.
-prompt_refiner:
-  enabled: true

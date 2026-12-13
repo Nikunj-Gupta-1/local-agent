@@ -8,14 +8,15 @@ tool calling, and dynamic model discovery.
 import json
 import requests
 from typing import Generator, Dict, Any, List, Optional
+from core.config import get_provider_model, normalize_ollama_url
 from core.providers.base import BaseProvider
 
 
 class OllamaProvider(BaseProvider):
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
-        self.url = config.get("ollama_url", "http://127.0.0.1:11434").rstrip("/")
-        self.model = config.get("model", "gemma4-e4b-64k:latest")
+        self.url = normalize_ollama_url(config.get("ollama_url", "http://127.0.0.1:11434"))
+        self.model = get_provider_model(config, "ollama")
         self.context_window = config.get("context_window", 65536)
 
     def test_connection(self) -> Dict[str, Any]:
@@ -79,36 +80,40 @@ class OllamaProvider(BaseProvider):
 
         try:
             r = requests.post(endpoint, json=payload, stream=True, timeout=300)
-            r.raise_for_status()
+            try:
+                r.raise_for_status()
 
-            for line in r.iter_lines(decode_unicode=True):
-                if not line:
-                    continue
-                try:
-                    chunk = json.loads(line)
-                except Exception:
-                    continue
+                for line in r.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+                    try:
+                        chunk = json.loads(line)
+                    except Exception:
+                        continue
 
-                msg = chunk.get("message", {})
-                content_delta = msg.get("content", "")
-                thinking_delta = msg.get("thinking", "")
-                tool_calls = msg.get("tool_calls", [])
+                    msg = chunk.get("message", {})
+                    content_delta = msg.get("content", "")
+                    thinking_delta = msg.get("thinking", "")
+                    tool_calls = msg.get("tool_calls", [])
 
-                if thinking_delta:
-                    full_thinking.append(thinking_delta)
-                    yield {"type": "thinking", "content": thinking_delta}
+                    if thinking_delta:
+                        full_thinking.append(thinking_delta)
+                        yield {"type": "thinking", "content": thinking_delta}
 
-                if content_delta:
-                    full_content.append(content_delta)
-                    yield {"type": "token", "content": content_delta}
+                    if content_delta:
+                        full_content.append(content_delta)
+                        yield {"type": "token", "content": content_delta}
 
-                if tool_calls:
-                    for tc in tool_calls:
-                        accumulated_tool_calls.append(tc)
-                        yield {"type": "tool_call", "tool_call": tc}
+                    if tool_calls:
+                        for tc in tool_calls:
+                            accumulated_tool_calls.append(tc)
+                            yield {"type": "tool_call", "tool_call": tc}
 
-                if chunk.get("done", False):
-                    break
+                    if chunk.get("done", False):
+                        break
+            finally:
+                if hasattr(r, "close"):
+                    r.close()
 
         except Exception as e:
             yield {"type": "error", "error": f"Ollama error: {str(e)}"}

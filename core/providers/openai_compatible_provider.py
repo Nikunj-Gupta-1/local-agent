@@ -1,8 +1,8 @@
 """
 core/providers/openai_compatible_provider.py
 ───────────────────────────────────────────
-Generic OpenAI-compatible provider for Magnitude, LM Studio, vLLM, LocalAI,
-Jan, OpenRouter, Groq, Together, and custom self-hosted endpoints.
+Generic OpenAI-compatible provider for Magnitude, OpenRouter, LM Studio, vLLM,
+LocalAI, Jan, Groq, Together, and custom self-hosted endpoints.
 
 Includes remote/slow-model safeguards:
   - Dedicated MagnitudeProvider preset (port 10100, /inference/v1, Bearer key)
@@ -12,66 +12,28 @@ Includes remote/slow-model safeguards:
   - Context-clamped max_tokens and optional thinking-control fallback on HTTP 400
 """
 
+from __future__ import annotations
+
 import json
 import time
 import uuid
+from typing import Any, Dict, Generator, List, Optional, Tuple
+
 import requests
-from urllib.parse import urlparse
-from typing import Generator, Dict, Any, List, Optional, Tuple
-from core.providers.base import BaseProvider
+
+from core.config import (
+    get_provider_api_key,
+    get_provider_model,
+    normalize_magnitude_url,
+    normalize_openai_base_url,
+)
 from core.context import (
-    estimate_request_tokens,
     compute_safe_max_tokens,
+    estimate_request_tokens,
     get_context_profile,
     normalize_context_mode,
 )
-
-
-def normalize_magnitude_url(raw: str, default_host: str = "127.0.0.1", default_port: int = 10100) -> str:
-    """
-    Accept a bare IP/hostname ('10.30.90.212'), host:port ('10.30.90.212:10100'),
-    or full URL ('http://10.30.90.212:10100/inference/v1') and normalize cleanly.
-    """
-    val = (raw or "").strip()
-    if not val:
-        return f"http://{default_host}:{default_port}/inference/v1"
-    if "://" not in val:
-        val = f"http://{val}"
-    parsed = urlparse(val)
-    scheme = parsed.scheme or "http"
-    host = parsed.hostname or default_host
-    port = parsed.port
-    path = (parsed.path or "").rstrip("/")
-
-    if not path:
-        if port is None:
-            port = default_port
-        path = "/inference/v1"
-    elif path == "/inference":
-        path = "/inference/v1"
-
-    netloc = f"{host}:{port}" if port else host
-    return f"{scheme}://{netloc}{path}".rstrip("/")
-
-
-def normalize_openai_base_url(raw: str, default_url: str = "http://localhost:1234/v1") -> str:
-    """
-    Normalize any standard OpenAI-compatible endpoint URL.
-    Accepts bare host:port ('10.30.90.212:1234') or full base URLs
-    ('https://openrouter.ai/api/v1', 'http://10.30.90.212:10100/inference/v1').
-    """
-    val = (raw or "").strip()
-    if not val:
-        return default_url.rstrip("/")
-    if "://" not in val:
-        val = f"http://{val}"
-    parsed = urlparse(val)
-    scheme = parsed.scheme or "http"
-    netloc = parsed.netloc
-    path = (parsed.path or "").rstrip("/")
-    if not path:
-        path = "/v1"
-    return f"{scheme}://{netloc}{path}".rstrip("/")
+from core.providers.base import BaseProvider
 
 
 class _ThinkTagStreamParser:
@@ -141,16 +103,18 @@ class _ThinkTagStreamParser:
 
 class OpenAICompatibleProvider(BaseProvider):
     provider_label = "OpenAI-compatible endpoint"
+    require_api_key = False
 
     def __init__(self, config: Dict[str, Any]):
         super().__init__(config)
         self.url = normalize_openai_base_url(config.get("openai_base_url") or "http://localhost:1234/v1")
-        self.api_key = config.get("openai_api_key", "")
-        self.model = config.get("model") or config.get("lm_model") or "local-model"
+        self.api_key = get_provider_api_key(config, "openai_compatible")
+        self.model = get_provider_model(config, "openai_compatible")
         self.context_window = self._resolve_context_window(config, default_ctx=65536)
         self.connect_timeout = float(config.get("connect_timeout", 15))
         self.read_timeout = float(config.get("read_timeout", 600))
         self.send_thinking_control = bool(config.get("send_thinking_control", False))
+        self._thinking_control_rejected = False
         self.overload_max_retries = int(config.get("overload_max_retries", 4))
         self.overload_retry_delay = float(config.get("overload_retry_delay", 1.5))
 
@@ -184,8 +148,7 @@ class OpenAICompatibleProvider(BaseProvider):
     def _bust_prefix_cache(messages: List[Dict[str, Any]], attempt_num: int) -> List[Dict[str, Any]]:
         """
         Return a shallow copy of messages with harmless leading whitespace added to the
-        first message so Magnitude bypasses a stale/evicted prefix-cache slot and runs
-        a clean fresh prefill.
+        first message so backends like Magnitude bypass a stale/evicted prefix-cache slot.
         """
         if not messages:
             return messages
@@ -203,10 +166,16 @@ class OpenAICompatibleProvider(BaseProvider):
             return int(get_context_profile(mode=mode, context_window=raw_ctx)["context_window"])
         return int(raw_ctx or default_ctx)
 
-    def _headers(self) -> Dict[str, str]:
-        headers = {"Content-Type": "application/json"}
+    def _extra_headers(self) -> Dict[str, str]:
+        return {}
+
+    def _headers(self, include_content_type: bool = True) -> Dict[str, str]:
+        headers: Dict[str, str] = {}
+        if include_content_type:
+            headers["Content-Type"] = "application/json"
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
+        headers.update(self._extra_headers())
         return headers
 
     @staticmethod
@@ -222,12 +191,21 @@ class OpenAICompatibleProvider(BaseProvider):
                 return str(body.get("detail") or body.get("message") or r.text[:250])
         except Exception:
             pass
-        return (r.text or "")[:250].strip()
+        return (getattr(r, "text", "") or "")[:250].strip()
 
     def test_connection(self) -> Dict[str, Any]:
+        if self.require_api_key and not self.api_key:
+            return {
+                "ok": False,
+                "message": f"{self.provider_label} API key is missing. Add it in Settings or via environment variable.",
+                "models": [],
+            }
         try:
-            headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
-            r = requests.get(f"{self.url}/models", headers=headers, timeout=self.connect_timeout)
+            r = requests.get(
+                f"{self.url}/models",
+                headers=self._headers(include_content_type=False),
+                timeout=self.connect_timeout,
+            )
             if r.status_code == 200:
                 data = r.json()
                 models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
@@ -251,13 +229,13 @@ class OpenAICompatibleProvider(BaseProvider):
         except requests.exceptions.Timeout:
             return {
                 "ok": False,
-                "message": f"Timed out connecting to {self.url} after {int(self.connect_timeout)}s. Check IP, port, and firewall.",
+                "message": f"Timed out connecting to {self.url} after {int(self.connect_timeout)}s. Check host, port, and firewall.",
                 "models": [],
             }
         except requests.exceptions.ConnectionError:
             return {
                 "ok": False,
-                "message": f"Cannot reach {self.provider_label} at {self.url}. Ensure the server and network access are enabled.",
+                "message": f"Cannot reach {self.provider_label} at {self.url}. Ensure the endpoint is reachable.",
                 "models": [],
             }
         except Exception as e:
@@ -275,6 +253,13 @@ class OpenAICompatibleProvider(BaseProvider):
         enable_thinking: bool = False,
         max_tokens: Optional[int] = None,
     ) -> Generator[Dict[str, Any], None, None]:
+        if self.require_api_key and not self.api_key:
+            yield {
+                "type": "error",
+                "error": f"{self.provider_label} API key is not configured. Please add it in Settings.",
+            }
+            return
+
         endpoint = f"{self.url}/chat/completions"
         headers = self._headers()
 
@@ -296,7 +281,7 @@ class OpenAICompatibleProvider(BaseProvider):
             payload["tools"] = tools
 
         used_thinking_kwargs = False
-        if not enable_thinking and self.send_thinking_control:
+        if not enable_thinking and self.send_thinking_control and not self._thinking_control_rejected:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
             used_thinking_kwargs = True
 
@@ -319,17 +304,19 @@ class OpenAICompatibleProvider(BaseProvider):
                 }
 
             try:
-                with requests.post(
+                r = requests.post(
                     endpoint,
                     json=payload,
                     headers=headers,
                     stream=True,
                     timeout=(self.connect_timeout, self.read_timeout),
-                ) as r:
+                )
+                try:
                     # Auto-retry once without chat_template_kwargs if the backend rejects extra fields
                     if r.status_code == 400 and used_thinking_kwargs:
                         payload.pop("chat_template_kwargs", None)
                         used_thinking_kwargs = False
+                        self._thinking_control_rejected = True
                         should_retry = True
                         retry_reason = "Retrying without chat_template_kwargs..."
                     elif r.status_code in (429, 503) or (
@@ -351,22 +338,22 @@ class OpenAICompatibleProvider(BaseProvider):
                                 )
                             else:
                                 retry_reason = (
-                                    f"{self.provider_label} busy / freeing memory (HTTP {r.status_code}) — "
+                                    f"{self.provider_label} busy / rate-limited (HTTP {r.status_code}) — "
                                     f"retrying in {retry_delay:.1f}s ({attempt + 1}/{max_attempts - 1})..."
                                 )
                         else:
                             tip = (
-                                "Tip: This is an internal Magnitude prefix-cache/residency error under tight memory. "
-                                "Try lowering context in Magnitude (e.g. 32k) or updating Magnitude on the remote laptop."
+                                "Tip: This is an internal prefix-cache/residency error under tight memory. "
+                                "Try lowering context or restarting the remote inference server."
                                 if is_prefix_err
                                 else (
-                                    "Tip: Lower 'Max Output Tokens' in Magnitude's model settings (e.g. 4096-8192 instead of 50k) "
-                                    "and close other open chats on the remote machine to free request memory."
+                                    "Tip: Lower 'Max Output Tokens' on your server (e.g. 4096-8192) "
+                                    "or wait briefly before retrying."
                                 )
                             )
                             yield {
                                 "type": "error",
-                                "error": f"[{self.provider_label} HTTP {r.status_code}] {detail or r.reason}. {tip}",
+                                "error": f"[{self.provider_label} HTTP {r.status_code}] {detail or getattr(r, 'reason', '')}. {tip}",
                             }
                             return
                     elif r.status_code >= 400:
@@ -384,7 +371,7 @@ class OpenAICompatibleProvider(BaseProvider):
                         else:
                             yield {
                                 "type": "error",
-                                "error": f"[{self.provider_label} HTTP {r.status_code}] {detail or r.reason}",
+                                "error": f"[{self.provider_label} HTTP {r.status_code}] {detail or getattr(r, 'reason', '')}",
                             }
                         return
                     else:
@@ -427,7 +414,7 @@ class OpenAICompatibleProvider(BaseProvider):
                                         )
                                     break
                                 hint = (
-                                    " Tip: Lower 'Max Output Tokens' in Magnitude (e.g. 4096-8192 instead of 50k) "
+                                    " Tip: Lower 'Max Output Tokens' on the server (e.g. 4096-8192) "
                                     "or switch Context Mode to Low 16k to reduce memory reservation."
                                     if (is_overload or is_prefix_err)
                                     else ""
@@ -490,6 +477,9 @@ class OpenAICompatibleProvider(BaseProvider):
                                             fn["arguments"] += fn_args
                                         if fn_name:
                                             fn["name"] = fn_name
+                finally:
+                    if hasattr(r, "close"):
+                        r.close()
 
                 if should_retry:
                     if retry_reason and "chat_template_kwargs" not in retry_reason:
@@ -550,8 +540,8 @@ class MagnitudeProvider(OpenAICompatibleProvider):
         self.url = normalize_magnitude_url(
             config.get("magnitude_url") or "http://127.0.0.1:10100/inference/v1"
         )
-        self.api_key = config.get("magnitude_api_key", "")
-        self.model = config.get("magnitude_model") or config.get("model") or "default"
+        self.api_key = get_provider_api_key(config, "magnitude")
+        self.model = get_provider_model(config, "magnitude")
         mode = normalize_context_mode(config.get("context_mode"))
         raw_ctx = config.get("magnitude_context_window") or config.get("context_window")
         if mode:

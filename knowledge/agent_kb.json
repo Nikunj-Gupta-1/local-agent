@@ -2,27 +2,27 @@
   {
     "id": "kb-arch-001",
     "category": "architecture",
-    "content": "Local Agent uses a multi-agent loop coordinated by AgentEngine (core/engine.py): PromptClassifier routes DIRECT vs PLAN, PlannerAgent decomposes tasks into a dependency DAG (depends_on) and replans on failures, ExecutorAgent runs scoped tool calls with scratchpad context, and CriticAgent verifies completion with read-only tools."
+    "content": "Local Agent uses a modular multi-agent loop coordinated by AgentEngine (core/engine.py): PromptClassifier routes DIRECT vs PLAN, PlannerAgent decomposes tasks into a dependency DAG (depends_on) and replans on failures, ExecutorAgent runs a unified tool-calling loop for both DIRECT and planned subtasks, and CriticAgent verifies completion with read-only tools."
   },
   {
     "id": "kb-safety-002",
     "category": "architecture",
-    "content": "Workspace safety controls: read_file, read_file_lines, stat_file, list_dir, and edit_file_lines are strictly confined to configured workspace_roots via Path boundary checks. write_file strips directory traversal and writes strictly inside output_dir. run_command enforces blocked_commands (rm -rf, mkfs, dd if=), 30s timeout, and 4000-char output cap."
+    "content": "Workspace safety controls: tools/guards.py enforces Path boundary checks shared by read_file, read_file_lines, stat_file, list_dir, and edit_file_lines against configured workspace_roots. write_file strips directory traversal and writes strictly inside output_dir. run_command enforces blocked_commands (rm -rf, mkfs, dd if=), timeout, and max_command_output_chars."
   },
   {
     "id": "kb-hitl-003",
     "category": "architecture",
-    "content": "Human-in-the-Loop (HITL) safety modes: Safe mode auto-runs reads and pauses on write_file, edit_file_lines, run_command, and plan_approval_required; Auto mode executes without prompts except ask_user and hard safety blocks; Strict mode requires approval for every tool call."
+    "content": "Human-in-the-Loop (HITL) safety modes (core/hitl.py): Safe mode auto-runs reads and pauses on write_file, edit_file_lines, run_command, and plan_approval_required; Auto mode executes without prompts except ask_user and hard safety blocks; Strict mode requires approval for every tool call."
   },
   {
     "id": "kb-rag-004",
     "category": "architecture",
-    "content": "Local Long-Term Memory RAG (core/memory/store.py) persists discoveries, architecture notes, and solution summaries in local SQLite (data/memory/memory.db) using hybrid BM25 keyword ranking plus cosine similarity from Ollama nomic-embed-text or hashed character-trigram embeddings."
+    "content": "Local Long-Term Memory RAG (core/memory/store.py) persists discoveries, architecture notes, and solution summaries in local SQLite (data/memory/memory.db) using hybrid BM25 keyword ranking plus cosine similarity from Ollama nomic-embed-text (with automatic offline cooldown fallback to hashed character-trigram embeddings)."
   },
   {
     "id": "kb-providers-005",
     "category": "architecture",
-    "content": "Unified BaseProvider supports five backends: remote/local Magnitude (/inference/v1 on port 10100 with Bearer Network Access Key, bare-IP URL normalization, and automatic retry on 503 overload and 500 prefix-cache residency errors), any standard OpenAI-compatible /v1 API (LM Studio, vLLM, OpenRouter, Groq), local Ollama (/api/chat, /api/tags), Google Gemini (:streamGenerateContent?alt=sse with functionDeclarations), and NVIDIA NIM (integrate.api.nvidia.com/v1 with rate pacing and 429/503 backoff)."
+    "content": "Unified BaseProvider supports five backends: remote/local Magnitude (/inference/v1 on port 10100 with Bearer Network Access Key and bare-IP URL normalization), OpenRouter (https://openrouter.ai/api/v1 with API key auth and live /models discovery), any standard OpenAI-compatible /v1 API (LM Studio, vLLM, Groq), local Ollama (/api/chat, /api/tags), and Google Gemini (:streamGenerateContent?alt=sse with functionDeclarations)."
   },
   {
     "id": "kb-workflow-006",
@@ -37,11 +37,11 @@
   {
     "id": "kb-troubleshooting-008",
     "category": "solution",
-    "content": "If Ollama returns connection refused at 127.0.0.1:11434, run `ollama serve` or launch Ollama.app. If NVIDIA NIM returns HTTP 410 Gone, switch to an active model such as nvidia/nemotron-3-ultra-550b-a55b in Settings. If remote Magnitude returns HTTP 503 overloaded ('bytes are required') or HTTP 500 prefix-cache residency errors, the provider retries automatically; lowering Max Output Tokens in Magnitude settings (e.g. 4096-8192 instead of 50k) and closing unused chats on the remote machine frees request memory."
+    "content": "If Ollama returns connection refused at 127.0.0.1:11434, run `ollama serve` or launch Ollama.app. For OpenRouter, verify OPENROUTER_API_KEY or openrouter_api_key in Settings. If remote Magnitude returns HTTP 503 overloaded ('bytes are required') or HTTP 500 prefix-cache residency errors, the provider retries automatically; lowering Max Output Tokens in Magnitude settings (e.g. 4096-8192) frees request memory."
   },
   {
     "id": "kb-context-009",
     "category": "architecture",
-    "content": "Selectable Context Window Modes (core/context.py) offer Low (16k), Normal (64k), and High (128k+) profiles controlling file/line/dir/command caps, memory/scratchpad budgets, multi-pass context eviction (preserving atomic tool-call turns), and clamped max_tokens. AgentEngine retains bounded multi-turn session history across prompts and resets cleanly via reset_session()."
+    "content": "Selectable Context Window Modes (core/context.py) offer Low (16k), Normal (64k), and High (128k+) profiles controlling file/line/dir/command caps, memory/scratchpad budgets, multi-pass context eviction (preserving atomic tool-call turns), and clamped max_tokens. SessionHistory (core/session.py) retains bounded multi-turn history across prompts and resets cleanly via reset_session()."
   }
 ]

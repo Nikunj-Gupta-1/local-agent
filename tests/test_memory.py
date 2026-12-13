@@ -68,6 +68,28 @@ class TestMemoryRAG(unittest.TestCase):
             self.assertIn("Relevant Past Memories", ctx)
             self.assertIn("HTTP-only cookie", ctx)
 
+    def test_ollama_offline_circuit_breaker_avoids_repeated_http_calls(self):
+        from unittest.mock import patch
+        import requests
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = str(Path(tmpdir) / "offline_memory.db")
+            store = MemoryStore(db_path=db_path, auto_seed=False, ollama_retry_cooldown=300.0)
+            calls = []
+
+            def fail_post(*args, **kwargs):
+                calls.append(args[0])
+                raise requests.exceptions.ConnectionError("Ollama offline")
+
+            with patch("core.memory.store.requests.post", side_effect=fail_post):
+                store.add_memory("First offline architecture note", project_path="/proj")
+                store.add_memory("Second offline architecture note", project_path="/proj")
+                res = store.query_memories("offline architecture", project_path="/proj")
+
+            # Must attempt Ollama at most once, then short-circuit to trigram embeddings with zero network calls
+            self.assertEqual(len(calls), 1)
+            self.assertGreaterEqual(len(res), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,6 @@ The agent can only write inside the configured output_dir.
 
 import os
 from pathlib import Path
-from datetime import datetime
 
 
 def _resolve_output(filename: str, output_dir: str) -> Path:

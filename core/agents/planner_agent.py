@@ -13,7 +13,7 @@ import re
 from typing import Any, Callable, Dict, Generator, List, Optional
 from core.providers.base import BaseProvider, call_chat_stream
 from core.context import fit_messages_to_budget, compute_safe_max_tokens
-from core.tools_schema import TOOLS_SCHEMA
+from core.tools_schema import TOOLS_SCHEMA, parse_tool_call
 
 PLANNER_TOOL_NAMES = {"list_dir", "find_similar_files", "stat_file", "read_file", "recall_memory", "ask_user"}
 
@@ -188,13 +188,7 @@ class PlannerAgent:
             if tool_calls and tool_runner is not None and turn < self.max_discovery_turns - 1:
                 messages.append({"role": "assistant", "content": raw, "tool_calls": tool_calls})
                 for tc in tool_calls:
-                    fn = tc.get("function", {})
-                    name = fn.get("name", "")
-                    raw_args = fn.get("arguments", {})
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                    except Exception:
-                        args = {}
+                    name, args = parse_tool_call(tc)
                     result = yield from tool_runner(name, args, tc)
                     messages.append({
                         "role": "tool",

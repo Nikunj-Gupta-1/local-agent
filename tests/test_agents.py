@@ -7,7 +7,7 @@ Integration & regression tests for:
   - Pre-registered HITL approval queues (zero synchronous deadlock)
   - Pre-execution Plan Review HITL with user feedback
   - Uncaught PermissionError fix in _dispatch_tool & sibling directory guard
-  - NvidiaProvider tools payload & BM25 long-query RAG recall with [MEM-...] citations
+  - OpenRouterProvider tools payload & BM25 long-query RAG recall with [MEM-...] citations
 """
 
 import json
@@ -20,7 +20,7 @@ from core.engine import AgentEngine
 from core.memory.hook import get_memory_context
 from core.memory.store import MemoryStore
 from core.providers.base import BaseProvider
-from core.providers.nvidia_provider import NvidiaProvider
+from core.providers.openrouter_provider import OpenRouterProvider
 from tools.files import _is_allowed
 
 
@@ -167,28 +167,40 @@ class TestMultiAgentAndFixes(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual(res.get("error_type"), "PermissionError")
 
-    def test_nvidia_provider_includes_tools_in_payload(self):
+    def test_openrouter_provider_includes_tools_in_payload(self):
         captured = {}
 
         class FakeResp:
             status_code = 200
-            def raise_for_status(self): pass
+
+            def raise_for_status(self):
+                pass
+
             def iter_lines(self, decode_unicode=True):
                 yield 'data: {"choices": [{"delta": {"content": "hi"}}]}'
                 yield 'data: [DONE]'
 
-        import core.providers.nvidia_provider as np_mod
-        orig_post = np_mod.requests.post
+        import core.providers.openai_compatible_provider as oai_mod
+
+        orig_post = oai_mod.requests.post
         try:
             def fake_post(url, json=None, headers=None, stream=True, timeout=60):
                 captured["payload"] = json
+                captured["headers"] = headers
                 return FakeResp()
-            np_mod.requests.post = fake_post
-            prov = NvidiaProvider({"nvidia_api_key": "nvapi-test", "nvidia_pace_delay": 0})
-            list(prov.chat_stream([{"role": "user", "content": "hi"}], tools=[{"type": "function", "function": {"name": "list_dir"}}]))
+
+            oai_mod.requests.post = fake_post
+            prov = OpenRouterProvider({"openrouter_api_key": "sk-or-test"})
+            list(
+                prov.chat_stream(
+                    [{"role": "user", "content": "hi"}],
+                    tools=[{"type": "function", "function": {"name": "list_dir"}}],
+                )
+            )
             self.assertIn("tools", captured["payload"])
+            self.assertEqual(captured["headers"]["Authorization"], "Bearer sk-or-test")
         finally:
-            np_mod.requests.post = orig_post
+            oai_mod.requests.post = orig_post
 
     def test_bm25_long_query_recall_and_citations(self):
         with tempfile.TemporaryDirectory() as td:
